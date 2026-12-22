@@ -72,22 +72,22 @@ pub struct LogEntry {
 }
 
 pub fn get_data_dir() -> PathBuf {
-    // Support portable mode if horizon-data exists next to executable or cwd
+    // Support portable mode if skubchat-data exists next to executable or cwd
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
-            let portable = parent.join("horizon-data");
+            let portable = parent.join("skubchat-data");
             if portable.exists() {
                 return portable;
             }
         }
     }
-    let cwd_portable = PathBuf::from("horizon-data");
+    let cwd_portable = PathBuf::from("skubchat-data");
     if cwd_portable.exists() {
         return cwd_portable;
     }
 
     let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("horizon-rust");
+    let dir = base.join("SkubChat");
     let _ = fs::create_dir_all(&dir);
     dir
 }

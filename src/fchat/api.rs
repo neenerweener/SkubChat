@@ -64,7 +64,7 @@ pub struct LoginResult {
 
 pub async fn get_api_ticket(account: &str, password: &str) -> Result<LoginResult, String> {
     let client = reqwest::Client::builder()
-        .user_agent("Horizon-Rust/2.5.5")
+        .user_agent("SkubChat/1.01a")
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
@@ -123,7 +123,7 @@ pub async fn fetch_character_data(
     character_name: &str,
 ) -> Result<Value, String> {
     let client = reqwest::Client::builder()
-        .user_agent("Horizon-Rust/2.5.5")
+        .user_agent("SkubChat/1.01a")
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 

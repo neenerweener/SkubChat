@@ -34,5 +34,5 @@ cargo build --release
 
 Where Data is Saved
 
-• Standard Mode: Saved in `%APPDATA%\horizon-rust` (includes login info, settings, and chat logs).
-• Portable Mode: Create a folder named `horizon-data` in the same folder as the `.exe` to store all your settings and logs locally instead.
+• Standard Mode: Saved in `%APPDATA%\SkubChat` (includes login info, settings, and chat logs).
+• Portable Mode: Create a folder named `skubchat-data` in the same folder as the `.exe` to store all your settings and logs locally instead.

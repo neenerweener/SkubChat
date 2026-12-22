@@ -1,5 +1,5 @@
 target/
-horizon-data/
+skubchat-data/
 *.log
 .DS_Store
 Thumbs.db
