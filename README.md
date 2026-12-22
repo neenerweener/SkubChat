@@ -1,3 +1,5 @@
+# [Download Here](https://github.com/neenerweener/SkubChat/releases/download/v1.0/SkubChat-v1.0-windows-x64.zip)
+
 A fast, lightweight F-Chat desktop client built in Rust.
 
 Key Features
