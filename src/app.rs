@@ -1,6 +1,6 @@
 use crate::bbcode::{
-    attach_user_context_menu, bold_family, render_bbcode, render_bbcode_styled, BbAction,
-    UserMenuAction, UserMenuFlags,
+    attach_user_context_menu, bold_family, render_bbcode, render_bbcode_full, render_bbcode_styled,
+    BbAction, UserMenuAction, UserMenuFlags,
 };
 use crate::fchat::api::{self, LoginResult, MemoData};
 use crate::fchat::protocol::{FChatEvent, WsConnection};
@@ -33,6 +33,12 @@ enum ViewMode {
     Ads,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RightPanelTab {
+    Members,
+    FriendsBookmarks,
+}
+
 #[derive(Clone)]
 struct OnlineUser {
     gender: String,
@@ -56,6 +62,7 @@ struct ChannelState {
     topic_collapsed: bool,
     sending_ads: bool,
     users: HashSet<String>,
+    ops: HashSet<String>,
     messages: Vec<ChatMessage>,
     unread: usize,
     view_mode: ViewMode,
@@ -75,6 +82,13 @@ struct ChannelSummary {
     characters: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfileTab {
+    Overview,
+    Info,
+    Images,
+}
+
 enum ModalState {
     Channels {
         tab_open: bool,
@@ -85,8 +99,10 @@ enum ModalState {
         loading: bool,
         error: Option<String>,
         data: Option<Value>,
-        tab_images: bool,
+        tab: ProfileTab,
         image_index: usize,
+        preload_index: usize,
+        save_status: Option<String>,
     },
     Status {
         status: String,
@@ -130,6 +146,7 @@ enum BgResult {
     MemoLoaded(String, Result<MemoData, String>),
     MemoSaved(String, Result<String, String>),
     BookmarkToggled(String, bool, Result<(), String>),
+    ImageSaved(String, Result<String, String>),
     ReportSubmitted {
         target: String,
         tab_name: String,
@@ -164,8 +181,11 @@ pub struct SkubChatApp {
     error: Option<String>,
 
     online_users: HashMap<String, OnlineUser>,
+    account_friends: Vec<api::FriendEntry>,
+    friends: HashSet<String>,
     bookmarks: HashSet<String>,
     ignored: HashSet<String>,
+    global_ops: HashSet<String>,
     public_channels: Vec<ChannelSummary>,
     private_channels: Vec<ChannelSummary>,
     joined_channels: BTreeMap<String, ChannelState>,
@@ -173,6 +193,7 @@ pub struct SkubChatApp {
     console_messages: Vec<ChatMessage>,
 
     active_tab: ActiveTab,
+    right_tab: RightPanelTab,
     chat_input: String,
     preview_bbcode: bool,
     settings: AppSettings,
@@ -216,14 +237,18 @@ impl SkubChatApp {
             loading: false,
             error: None,
             online_users: HashMap::new(),
+            account_friends: Vec::new(),
+            friends: HashSet::new(),
             bookmarks: HashSet::new(),
             ignored: HashSet::new(),
+            global_ops: HashSet::new(),
             public_channels: Vec::new(),
             private_channels: Vec::new(),
             joined_channels: BTreeMap::new(),
             pm_conversations: BTreeMap::new(),
             console_messages: Vec::new(),
             active_tab: ActiveTab::Console,
+            right_tab: RightPanelTab::Members,
             chat_input: String::new(),
             preview_bbcode: false,
             settings,
@@ -668,8 +693,10 @@ impl SkubChatApp {
             loading: true,
             error: None,
             data: None,
-            tab_images: false,
+            tab: ProfileTab::Overview,
             image_index: 0,
+            preload_index: 0,
+            save_status: None,
         });
         let tx = self.bg_tx.clone();
         let account = self.account.clone();
@@ -688,6 +715,8 @@ impl SkubChatApp {
                     self.account = res.account.clone();
                     self.ticket = res.ticket;
                     self.characters = res.characters;
+                    self.account_friends = res.friends;
+                    self.friends.clear();
                     self.bookmarks = res
                         .bookmarks
                         .into_iter()
@@ -796,6 +825,23 @@ impl SkubChatApp {
                         self.add_console(format!("Bookmark error for {user}: {err}"));
                     }
                 },
+                BgResult::ImageSaved(char_name, res) => {
+                    let msg = match &res {
+                        Ok(path) => format!("Saved image to {path}"),
+                        Err(err) => format!("Save failed: {err}"),
+                    };
+                    if let Some(ModalState::Profile {
+                        name: cur_name,
+                        save_status,
+                        ..
+                    }) = &mut self.modal
+                    {
+                        if *cur_name == char_name {
+                            *save_status = Some(msg.clone());
+                        }
+                    }
+                    self.add_console(msg);
+                }
                 BgResult::ReportSubmitted {
                     target,
                     tab_name,
@@ -848,6 +894,12 @@ impl SkubChatApp {
                     .and_then(|v| v.as_str())
                     .unwrap_or(&self.character)
                     .to_string();
+                self.friends = self
+                    .account_friends
+                    .iter()
+                    .filter(|f| f.source_name.eq_ignore_ascii_case(&char_name))
+                    .map(|f| f.dest_name.to_lowercase())
+                    .collect();
                 self.add_console(format!("Identified as {char_name}"));
                 self.send_cmd("CHA", None);
                 self.send_cmd("ORS", None);
@@ -942,6 +994,50 @@ impl SkubChatApp {
                     }
                 }
             }
+            "ADL" => {
+                if let Some(ops) = data.get("ops").and_then(|v| v.as_array()) {
+                    self.global_ops = ops
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_lowercase()))
+                        .collect();
+                }
+            }
+            "FRL" => {
+                if let Some(chars) = data.get("characters").and_then(|v| v.as_array()) {
+                    for c in chars.iter().filter_map(|v| v.as_str()) {
+                        self.friends.insert(c.to_lowercase());
+                    }
+                }
+            }
+            "COL" => {
+                let id = data.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(ch) = self.joined_channels.get_mut(id) {
+                    if let Some(oplist) = data.get("oplist").and_then(|v| v.as_array()) {
+                        ch.ops = oplist
+                            .iter()
+                            .filter_map(|v| v.as_str().map(|s| s.to_lowercase()))
+                            .collect();
+                    }
+                }
+            }
+            "COA" => {
+                let id = data.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+                if let (Some(ch), Some(who)) = (
+                    self.joined_channels.get_mut(id),
+                    data.get("character").and_then(|v| v.as_str()),
+                ) {
+                    ch.ops.insert(who.to_lowercase());
+                }
+            }
+            "COR" => {
+                let id = data.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+                if let (Some(ch), Some(who)) = (
+                    self.joined_channels.get_mut(id),
+                    data.get("character").and_then(|v| v.as_str()),
+                ) {
+                    ch.ops.remove(&who.to_lowercase());
+                }
+            }
             "CHA" => {
                 self.public_channels = Self::parse_channel_list(&data);
             }
@@ -976,6 +1072,7 @@ impl SkubChatApp {
                                 topic_collapsed: false,
                                 sending_ads: false,
                                 users: HashSet::new(),
+                                ops: HashSet::new(),
                                 messages: history,
                                 unread: 0,
                                 view_mode: ViewMode::Both,
@@ -1728,14 +1825,38 @@ impl SkubChatApp {
                 });
             });
 
-        // Right Member List
+        // Right Member List (sorted: Channel Mods -> Friends -> Bookmarks -> Others)
+        let ch_ops_set: HashSet<String> = match &self.active_tab {
+            ActiveTab::Channel(id) => self
+                .joined_channels
+                .get(id)
+                .map(|c| c.ops.clone())
+                .unwrap_or_default(),
+            _ => HashSet::new(),
+        };
+
         let members: Vec<String> = match &self.active_tab {
             ActiveTab::Channel(id) => self
                 .joined_channels
                 .get(id)
                 .map(|c| {
                     let mut v: Vec<String> = c.users.iter().cloned().collect();
-                    v.sort_by_key(|a| a.to_lowercase());
+                    v.sort_by(|a, b| {
+                        let a_low = a.to_lowercase();
+                        let b_low = b.to_lowercase();
+                        let rank = |low: &str| -> u8 {
+                            if ch_ops_set.contains(low) || self.global_ops.contains(low) {
+                                0
+                            } else if self.friends.contains(low) {
+                                1
+                            } else if self.bookmarks.contains(low) {
+                                2
+                            } else {
+                                3
+                            }
+                        };
+                        rank(&a_low).cmp(&rank(&b_low)).then_with(|| a_low.cmp(&b_low))
+                    });
                     v
                 })
                 .unwrap_or_default(),
@@ -1744,36 +1865,148 @@ impl SkubChatApp {
         };
 
         egui::SidePanel::right("hz_members")
-            .exact_width(210.0)
+            .exact_width(250.0)
             .show(ctx, |ui| {
-                ui.label(RichText::new(format!("Members ({})", members.len())).strong());
+                let mut fb_map: BTreeMap<String, String> = BTreeMap::new();
+                for f in &self.friends {
+                    fb_map.insert(f.clone(), f.clone());
+                }
+                for b in &self.bookmarks {
+                    fb_map.entry(b.clone()).or_insert_with(|| b.clone());
+                }
+                for online_name in self.online_users.keys() {
+                    let low = online_name.to_lowercase();
+                    if fb_map.contains_key(&low) {
+                        fb_map.insert(low, online_name.clone());
+                    }
+                }
+                let mut fb_list: Vec<String> = fb_map.into_values().collect();
+                fb_list.sort_by(|a, b| {
+                    let a_on = self.online_users.contains_key(a);
+                    let b_on = self.online_users.contains_key(b);
+                    let a_low = a.to_lowercase();
+                    let b_low = b.to_lowercase();
+                    let a_f = self.friends.contains(&a_low);
+                    let b_f = self.friends.contains(&b_low);
+                    b_on.cmp(&a_on)
+                        .then_with(|| b_f.cmp(&a_f))
+                        .then_with(|| a_low.cmp(&b_low))
+                });
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(
+                            self.right_tab == RightPanelTab::Members,
+                            format!("Members ({})", members.len()),
+                        )
+                        .clicked()
+                    {
+                        self.right_tab = RightPanelTab::Members;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.right_tab == RightPanelTab::FriendsBookmarks,
+                            format!("Friends ({})", fb_list.len()),
+                        )
+                        .clicked()
+                    {
+                        self.right_tab = RightPanelTab::FriendsBookmarks;
+                    }
+                });
                 ui.separator();
-                ScrollArea::vertical().id_salt("members_scroll").show(ui, |ui| {
-                    for name in &members {
-                        let u = self.online_users.get(name);
-                        let gender = u.map(|x| x.gender.as_str()).unwrap_or("None");
-                        let status = u.map(|x| x.status.as_str()).unwrap_or("online");
-                        ui.horizontal(|ui| {
-                            ui.colored_label(Self::status_color(status), "●");
-                            let resp = ui.link(
-                                RichText::new(name)
-                                    .family(bold_family())
-                                    .strong()
-                                    .color(Self::gender_color(gender)),
-                            );
-                            attach_user_context_menu(
-                                &resp,
-                                name,
-                                &self.character,
-                                self.user_menu_flags(name),
-                                &mut pending_user_menu,
-                            );
-                            if resp.clicked() {
-                                pending_open_profile = Some(name.clone());
+
+                match self.right_tab {
+                    RightPanelTab::Members => {
+                        ScrollArea::vertical().id_salt("members_scroll").show(ui, |ui| {
+                            for name in &members {
+                                let low = name.to_lowercase();
+                                let is_op = ch_ops_set.contains(&low) || self.global_ops.contains(&low);
+                                let is_friend = self.friends.contains(&low);
+                                let is_bookmark = self.bookmarks.contains(&low);
+                                let u = self.online_users.get(name);
+                                let gender = u.map(|x| x.gender.as_str()).unwrap_or("None");
+                                let status = u.map(|x| x.status.as_str()).unwrap_or("online");
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.colored_label(Self::status_color(status), "●");
+                                    if is_op {
+                                        ui.colored_label(Color32::from_rgb(255, 215, 0), "🛡")
+                                            .on_hover_text("Channel Moderator");
+                                    }
+                                    if is_friend {
+                                        ui.colored_label(Color32::from_rgb(255, 105, 180), "♥")
+                                            .on_hover_text("Friend");
+                                    }
+                                    if is_bookmark {
+                                        ui.colored_label(Color32::from_rgb(255, 215, 0), "★")
+                                            .on_hover_text("Bookmarked");
+                                    }
+                                    let resp = ui.link(
+                                        RichText::new(name)
+                                            .family(bold_family())
+                                            .strong()
+                                            .color(Self::gender_color(gender)),
+                                    );
+                                    attach_user_context_menu(
+                                        &resp,
+                                        name,
+                                        &self.character,
+                                        self.user_menu_flags(name),
+                                        &mut pending_user_menu,
+                                    );
+                                    if resp.clicked() {
+                                        pending_open_profile = Some(name.clone());
+                                    }
+                                });
                             }
                         });
                     }
-                });
+                    RightPanelTab::FriendsBookmarks => {
+                        ScrollArea::vertical().id_salt("friends_bookmarks_scroll").show(ui, |ui| {
+                            for name in &fb_list {
+                                let low = name.to_lowercase();
+                                let is_friend = self.friends.contains(&low);
+                                let is_bookmark = self.bookmarks.contains(&low);
+                                let u = self.online_users.get(name);
+                                let gender = u.map(|x| x.gender.as_str()).unwrap_or("None");
+                                let status = u.map(|x| x.status.as_str()).unwrap_or("offline");
+                                let color = if u.is_some() {
+                                    Self::gender_color(gender)
+                                } else {
+                                    Color32::from_rgb(130, 134, 142)
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.colored_label(Self::status_color(status), "●");
+                                    if is_friend {
+                                        ui.colored_label(Color32::from_rgb(255, 105, 180), "♥")
+                                            .on_hover_text("Friend");
+                                    }
+                                    if is_bookmark {
+                                        ui.colored_label(Color32::from_rgb(255, 215, 0), "★")
+                                            .on_hover_text("Bookmarked");
+                                    }
+                                    let resp = ui.link(
+                                        RichText::new(name)
+                                            .family(bold_family())
+                                            .strong()
+                                            .color(color),
+                                    );
+                                    attach_user_context_menu(
+                                        &resp,
+                                        name,
+                                        &self.character,
+                                        self.user_menu_flags(name),
+                                        &mut pending_user_menu,
+                                    );
+                                    if resp.clicked() {
+                                        pending_open_profile = Some(name.clone());
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }
             });
 
         // Bottom Chat Input Bar (always pinned at the bottom between left & right sidebars)
@@ -2331,6 +2564,7 @@ impl SkubChatApp {
         let mut save_status: Option<(String, String)> = None;
         let mut save_settings: Option<AppSettings> = None;
         let mut trigger_save_memo: Option<(String, String, String)> = None;
+        let mut trigger_save_image: Option<(String, String, String)> = None;
         let mut trigger_submit_report: Option<(String, String, String, String, String)> = None;
         let mut modal_bb_action: Option<BbAction> = None;
 
@@ -2385,12 +2619,20 @@ impl SkubChatApp {
 
                         ScrollArea::vertical().id_salt("channel_browser_scroll").show(ui, |ui| {
                             for ch in filtered.into_iter().take(200) {
+                                let already_joined = self.joined_channels.contains_key(&ch.name);
                                 ui.horizontal(|ui| {
-                                    if ui.button(&ch.title).clicked() {
-                                        join_ch = Some(ch.name.clone());
-                                        close_modal = true;
+                                    if ui
+                                        .selectable_label(already_joined, &ch.title)
+                                        .clicked()
+                                    {
+                                        if !already_joined {
+                                            join_ch = Some(ch.name.clone());
+                                        }
                                     }
                                     ui.label(RichText::new(format!("{} users", ch.characters)).weak());
+                                    if already_joined {
+                                        ui.colored_label(Color32::from_rgb(59, 165, 93), "✓");
+                                    }
                                 });
                             }
                         });
@@ -2401,18 +2643,31 @@ impl SkubChatApp {
                 loading,
                 error,
                 data,
-                tab_images,
+                tab,
                 image_index,
+                preload_index,
+                save_status,
             }) => {
                 let title = format!("Profile: {name}");
+                let max_prof_w = (ctx.screen_rect().width() * 0.75).max(520.0);
                 egui::Window::new(title)
                     .collapsible(false)
                     .resizable(true)
-                    .default_size([620.0, 520.0])
+                    .max_width(max_prof_w)
+                    .default_size([max_prof_w.min(840.0), 580.0])
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
-                            if ui.selectable_label(!*tab_images, "Info").clicked() {
-                                *tab_images = false;
+                            if ui
+                                .selectable_label(*tab == ProfileTab::Overview, "Overview")
+                                .clicked()
+                            {
+                                *tab = ProfileTab::Overview;
+                            }
+                            if ui
+                                .selectable_label(*tab == ProfileTab::Info, "Info")
+                                .clicked()
+                            {
+                                *tab = ProfileTab::Info;
                             }
                             let img_count = data
                                 .as_ref()
@@ -2421,10 +2676,10 @@ impl SkubChatApp {
                                 .map(|a| a.len())
                                 .unwrap_or(0);
                             if ui
-                                .selectable_label(*tab_images, format!("Images ({img_count})"))
+                                .selectable_label(*tab == ProfileTab::Images, format!("Images ({img_count})"))
                                 .clicked()
                             {
-                                *tab_images = true;
+                                *tab = ProfileTab::Images;
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.button("Close").clicked() {
@@ -2439,28 +2694,17 @@ impl SkubChatApp {
                         } else if let Some(err) = error {
                             ui.colored_label(Color32::from_rgb(255, 110, 110), err);
                         } else if let Some(prof) = data {
-                            if *tab_images {
-                                let imgs = prof
-                                    .get("images")
-                                    .and_then(|v| v.as_array())
-                                    .cloned()
-                                    .unwrap_or_default();
-                                if imgs.is_empty() {
-                                    ui.label("No images on this profile.");
-                                } else {
-                                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-                                        *image_index = (*image_index + imgs.len() - 1) % imgs.len();
-                                    }
-                                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-                                        *image_index = (*image_index + 1) % imgs.len();
-                                    }
-                                    let idx = (*image_index).min(imgs.len() - 1);
-                                    let cur = &imgs[idx];
-                                    let url = cur
-                                        .get("url")
-                                        .and_then(|v| v.as_str())
-                                        .map(String::from)
-                                        .unwrap_or_else(|| {
+                            match *tab {
+                                ProfileTab::Images => {
+                                    let imgs = prof
+                                        .get("images")
+                                        .and_then(|v| v.as_array())
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    if imgs.is_empty() {
+                                        ui.label("No images on this profile.");
+                                    } else {
+                                        let img_url_for = |cur: &Value| -> (String, String) {
                                             let iid = cur
                                                 .get("id")
                                                 .or_else(|| cur.get("image_id"))
@@ -2470,76 +2714,236 @@ impl SkubChatApp {
                                                 .get("extension")
                                                 .and_then(|v| v.as_str())
                                                 .unwrap_or("png");
-                                            format!("https://static.f-list.net/images/charimage/{iid}.{ext}")
+                                            let url = cur
+                                                .get("url")
+                                                .and_then(|v| v.as_str())
+                                                .map(String::from)
+                                                .unwrap_or_else(|| {
+                                                    format!("https://static.f-list.net/images/charimage/{iid}.{ext}")
+                                                });
+                                            let fname = format!(
+                                                "{}_{}.{}",
+                                                name.chars()
+                                                    .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                                                    .collect::<String>(),
+                                                iid,
+                                                ext
+                                            );
+                                            (url, fname)
+                                        };
+
+                                        // Sequential preloading: load image 0 first, then 1, 2, ... one by one
+                                        if *preload_index < imgs.len() {
+                                            let (pre_url, _) = img_url_for(&imgs[*preload_index]);
+                                            match ctx.try_load_texture(
+                                                &pre_url,
+                                                egui::TextureOptions::LINEAR,
+                                                egui::SizeHint::default(),
+                                            ) {
+                                                Ok(egui::load::TexturePoll::Ready { .. }) | Err(_) => {
+                                                    *preload_index += 1;
+                                                    ctx.request_repaint();
+                                                }
+                                                Ok(egui::load::TexturePoll::Pending { .. }) => {}
+                                            }
+                                        }
+
+                                        if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                                            *image_index = (*image_index + imgs.len() - 1) % imgs.len();
+                                            *save_status = None;
+                                        }
+                                        if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                                            *image_index = (*image_index + 1) % imgs.len();
+                                            *save_status = None;
+                                        }
+                                        let idx = (*image_index).min(imgs.len() - 1);
+                                        let (url, fname) = img_url_for(&imgs[idx]);
+
+                                        ui.horizontal(|ui| {
+                                            if ui.button("◀").clicked() {
+                                                *image_index = (idx + imgs.len() - 1) % imgs.len();
+                                                *save_status = None;
+                                            }
+                                            ui.label(format!("Image {} of {}", idx + 1, imgs.len()));
+                                            if ui.button("▶").clicked() {
+                                                *image_index = (idx + 1) % imgs.len();
+                                                *save_status = None;
+                                            }
+                                            if ui.button("Save Image").clicked() {
+                                                *save_status = Some("Saving...".to_string());
+                                                trigger_save_image = Some((name.clone(), url.clone(), fname));
+                                            }
+                                            if *preload_index < imgs.len() {
+                                                ui.label(
+                                                    RichText::new(format!("Preloading {}/{}...", *preload_index + 1, imgs.len()))
+                                                        .small()
+                                                        .weak(),
+                                                );
+                                            }
                                         });
-                                    ui.horizontal(|ui| {
-                                        if ui.button("◀").clicked() {
-                                            *image_index = (idx + imgs.len() - 1) % imgs.len();
+                                        if let Some(st) = save_status {
+                                            ui.label(RichText::new(st.as_str()).small().weak());
                                         }
-                                        ui.label(format!("Image {} of {}", idx + 1, imgs.len()));
-                                        if ui.button("▶").clicked() {
-                                            *image_index = (idx + 1) % imgs.len();
-                                        }
-                                    });
-                                    ui.add(
-                                        egui::Image::new(url)
-                                            .fit_to_exact_size(Vec2::new(560.0, 380.0))
-                                            .rounding(8.0),
-                                    );
-                                }
-                            } else {
-                                ScrollArea::vertical().id_salt("profile_info_scroll").show(ui, |ui| {
-                                    ui.horizontal(|ui| {
                                         ui.add(
-                                            egui::Image::new(Self::avatar_url(name))
-                                                .fit_to_exact_size(Vec2::splat(64.0))
+                                            egui::Image::new(url)
+                                                .fit_to_exact_size(Vec2::new(780.0, 440.0))
                                                 .rounding(8.0),
                                         );
-                                        ui.vertical(|ui| {
-                                            ui.heading(name.as_str());
-                                            if let Some(ct) = prof.get("custom_title").and_then(|v| v.as_str()) {
-                                                if !ct.is_empty() {
-                                                    ui.label(RichText::new(ct).weak());
-                                                }
+                                    }
+                                }
+                                ProfileTab::Info => {
+                                    ScrollArea::vertical().id_salt("profile_info_tab_scroll").show(ui, |ui| {
+                                        if let Some(tags) = prof.get("resolved_infotags").and_then(|v| v.as_array()) {
+                                            if tags.is_empty() {
+                                                ui.label("No info tags set.");
+                                            } else {
+                                                egui::Grid::new("profile_infotags_grid")
+                                                    .num_columns(2)
+                                                    .spacing([16.0, 6.0])
+                                                    .striped(true)
+                                                    .show(ui, |ui| {
+                                                        for t in tags {
+                                                            let tn = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                                            let tv = t.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                                                            ui.label(RichText::new(tn).family(bold_family()).strong());
+                                                            ui.label(tv);
+                                                            ui.end_row();
+                                                        }
+                                                    });
                                             }
-                                            if ui.button("Send PM").clicked() {
-                                                open_pm = Some(name.clone());
-                                                close_modal = true;
-                                            }
-                                        });
-                                    });
-                                    ui.add_space(8.0);
-                                    if let Some(tags) = prof.get("resolved_infotags").and_then(|v| v.as_array()) {
-                                        for t in tags {
-                                            let tn = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                                            let tv = t.get("value").and_then(|v| v.as_str()).unwrap_or("");
-                                            ui.label(format!("{tn}: {tv}"));
+                                        } else {
+                                            ui.label("No info tags set.");
                                         }
-                                        ui.add_space(8.0);
-                                    }
-                                    let desc = prof
-                                        .get("description")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("No description.");
-                                    if let Some(act) = render_bbcode(
-                                        ui,
-                                        desc,
-                                        show_eicons_snap,
-                                        &my_char_snap,
-                                        &|u| UserMenuFlags {
-                                            is_bookmarked: bookmarks_snap
-                                                .contains(&u.to_lowercase()),
-                                            is_ignored: ignored_snap
-                                                .iter()
-                                                .any(|x| x.eq_ignore_ascii_case(u)),
-                                            is_ads_hidden: hidden_ads_snap
-                                                .iter()
-                                                .any(|x| x.eq_ignore_ascii_case(u)),
-                                        },
-                                    ) {
-                                        modal_bb_action = Some(act);
-                                    }
-                                });
+                                    });
+                                }
+                                ProfileTab::Overview => {
+                                    let avail_h = ui.available_height().max(320.0);
+                                    let total_w = ui.available_width();
+                                    let left_w = 230.0_f32;
+                                    let right_w = (total_w - left_w - 36.0).max(260.0);
+                                    ui.horizontal_top(|ui| {
+                                        // Left base info box
+                                        egui::Frame::group(ui.style())
+                                            .inner_margin(10.0)
+                                            .rounding(8.0)
+                                            .show(ui, |ui| {
+                                                ui.set_width(left_w);
+                                                ui.set_min_height(avail_h - 24.0);
+                                                ScrollArea::vertical()
+                                                    .id_salt("profile_base_info_scroll")
+                                                    .max_width(left_w)
+                                                    .max_height(avail_h - 24.0)
+                                                    .show(ui, |ui| {
+                                                        ui.vertical(|ui| {
+                                                            ui.set_width(left_w - 8.0);
+                                                            ui.horizontal(|ui| {
+                                                                ui.add(
+                                                                    egui::Image::new(Self::avatar_url(name))
+                                                                        .fit_to_exact_size(Vec2::splat(56.0))
+                                                                        .rounding(8.0),
+                                                                );
+                                                                ui.vertical(|ui| {
+                                                                    ui.heading(RichText::new(name.as_str()).family(bold_family()).strong());
+                                                                    if let Some(ct) = prof.get("custom_title").and_then(|v| v.as_str()) {
+                                                                        if !ct.is_empty() {
+                                                                            ui.label(RichText::new(ct).small().weak());
+                                                                        }
+                                                                    }
+                                                                });
+                                                            });
+                                                            ui.add_space(6.0);
+                                                            if ui.button("Send PM").clicked() {
+                                                                open_pm = Some(name.clone());
+                                                                close_modal = true;
+                                                            }
+                                                            ui.separator();
+
+                                                            let base_keys = [
+                                                                "Gender",
+                                                                "Age",
+                                                                "Species",
+                                                                "Orientation",
+                                                                "Furry preference",
+                                                                "Desired RP length",
+                                                                "Dom/Sub Role",
+                                                                "Position",
+                                                                "Height/Size",
+                                                                "Build",
+                                                            ];
+                                                            if let Some(tags) = prof.get("resolved_infotags").and_then(|v| v.as_array()) {
+                                                                let mut shown_any = false;
+                                                                for key in base_keys {
+                                                                    if let Some(found) = tags.iter().find(|t| {
+                                                                        t.get("name")
+                                                                            .and_then(|v| v.as_str())
+                                                                            .is_some_and(|n| n.eq_ignore_ascii_case(key))
+                                                                    }) {
+                                                                        let tn = found.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                                                        let tv = found.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                                                                        ui.label(RichText::new(format!("{tn}:")).small().weak());
+                                                                        ui.label(RichText::new(tv).family(bold_family()).strong());
+                                                                        ui.add_space(4.0);
+                                                                        shown_any = true;
+                                                                    }
+                                                                }
+                                                                if !shown_any {
+                                                                    for t in tags.iter().take(8) {
+                                                                        let tn = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                                                        let tv = t.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                                                                        ui.label(RichText::new(format!("{tn}:")).small().weak());
+                                                                        ui.label(RichText::new(tv).family(bold_family()).strong());
+                                                                        ui.add_space(4.0);
+                                                                    }
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                            });
+
+                                        // Right profile description with all BBCode + inline images
+                                        egui::Frame::group(ui.style())
+                                            .inner_margin(10.0)
+                                            .rounding(8.0)
+                                            .show(ui, |ui| {
+                                                ui.set_width(right_w);
+                                                ui.set_min_height(avail_h - 24.0);
+                                                ScrollArea::vertical()
+                                                    .id_salt("profile_info_scroll")
+                                                    .max_width(right_w)
+                                                    .max_height(avail_h - 24.0)
+                                                    .show(ui, |ui| {
+                                                        ui.vertical(|ui| {
+                                                            ui.set_width(right_w - 8.0);
+                                                            let desc = prof
+                                                                .get("description")
+                                                                .and_then(|v| v.as_str())
+                                                                .unwrap_or("No description.");
+                                                            let inlines_val = prof.get("inlines");
+                                                            if let Some(act) = render_bbcode_full(
+                                                                ui,
+                                                                desc,
+                                                                show_eicons_snap,
+                                                                false,
+                                                                inlines_val,
+                                                                &my_char_snap,
+                                                                &|u| UserMenuFlags {
+                                                                    is_bookmarked: bookmarks_snap
+                                                                        .contains(&u.to_lowercase()),
+                                                                    is_ignored: ignored_snap
+                                                                        .iter()
+                                                                        .any(|x| x.eq_ignore_ascii_case(u)),
+                                                                    is_ads_hidden: hidden_ads_snap
+                                                                        .iter()
+                                                                        .any(|x| x.eq_ignore_ascii_case(u)),
+                                                                },
+                                                            ) {
+                                                                modal_bb_action = Some(act);
+                                                            }
+                                                        });
+                                                    });
+                                            });
+                                    });
+                                }
                             }
                         }
                     });
@@ -2786,6 +3190,33 @@ impl SkubChatApp {
             self.rt.spawn(async move {
                 let res = api::save_character_memo(&account, &ticket, &tid, &note).await;
                 let _ = tx.send(BgResult::MemoSaved(name, res));
+                ctx_c.request_repaint();
+            });
+        }
+        if let Some((char_name, img_url, fname)) = trigger_save_image {
+            let tx = self.bg_tx.clone();
+            let ctx_c = ctx.clone();
+            self.rt.spawn(async move {
+                let res = async {
+                    let resp = reqwest::get(&img_url)
+                        .await
+                        .map_err(|e| format!("Download failed: {e}"))?;
+                    if !resp.status().is_success() {
+                        return Err(format!("HTTP {}", resp.status()));
+                    }
+                    let bytes = resp
+                        .bytes()
+                        .await
+                        .map_err(|e| format!("Read failed: {e}"))?;
+                    let dir = dirs::download_dir()
+                        .unwrap_or_else(|| storage::get_data_dir().join("saved_images"));
+                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    let out_path = dir.join(fname);
+                    std::fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
+                    Ok(out_path.to_string_lossy().to_string())
+                }
+                .await;
+                let _ = tx.send(BgResult::ImageSaved(char_name, res));
                 ctx_c.request_repaint();
             });
         }

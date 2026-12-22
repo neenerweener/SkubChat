@@ -1,4 +1,5 @@
-use egui::{Align, Color32, FontFamily, FontId, RichText, TextFormat, Ui};
+use egui::{Align, Color32, FontFamily, FontId, RichText, TextFormat, Ui, Vec2};
+use serde_json::Value;
 
 pub fn bold_family() -> FontFamily {
     FontFamily::Name("bold".into())
@@ -14,6 +15,8 @@ pub enum BbSegment {
         strike: bool,
         sup: bool,
         sub: bool,
+        big: bool,
+        small: bool,
         color: Option<Color32>,
     },
     Link {
@@ -25,7 +28,17 @@ pub enum BbSegment {
         title: String,
         channel_id: String,
     },
+    Icon(String),
     Eicon(String),
+    InlineImage {
+        id_or_url: String,
+        alt: String,
+    },
+    Collapse {
+        title: String,
+        body: String,
+    },
+    Quote(String),
     Spoiler(String),
 }
 
@@ -174,7 +187,34 @@ struct StyleState {
     strike: bool,
     sup: bool,
     sub: bool,
+    big: bool,
+    small: bool,
     color: Option<Color32>,
+}
+
+fn find_matching_close_tag(rest: &str, open_prefix: &str, close_tag: &str) -> Option<usize> {
+    let lower = rest.to_lowercase();
+    let mut depth = 1usize;
+    let mut pos = 0usize;
+    while pos < lower.len() {
+        let next_open = lower[pos..].find(open_prefix).map(|p| pos + p);
+        let next_close = lower[pos..].find(close_tag).map(|p| pos + p);
+        match (next_open, next_close) {
+            (Some(o), Some(c)) if o < c => {
+                depth += 1;
+                pos = o + open_prefix.len();
+            }
+            (_, Some(c)) => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(c);
+                }
+                pos = c + close_tag.len();
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -203,6 +243,8 @@ pub fn parse_bbcode_styled(raw: &str, base_italic: bool) -> Vec<BbSegment> {
                 strike: st.strike,
                 sup: st.sup,
                 sub: st.sub,
+                big: st.big,
+                small: st.small,
                 color: st.color,
             });
         }
@@ -226,9 +268,70 @@ pub fn parse_bbcode_styled(raw: &str, base_italic: bool) -> Vec<BbSegment> {
                             strike: style.strike,
                             sup: style.sup,
                             sub: style.sub,
+                            big: style.big,
+                            small: style.small,
                             color: style.color,
                         });
                         i = i + rel_end + 1 + close_rel + "[/noparse]".len();
+                        continue;
+                    }
+                }
+
+                if tag_lower == "icon" {
+                    if let Some(close_rel) = input[i + rel_end + 1..].to_lowercase().find("[/icon]") {
+                        flush(&mut buf, &mut out, &style);
+                        let name = input[i + rel_end + 1..i + rel_end + 1 + close_rel].trim();
+                        out.push(BbSegment::Icon(name.to_string()));
+                        i = i + rel_end + 1 + close_rel + "[/icon]".len();
+                        continue;
+                    }
+                }
+
+                if tag_lower == "img" {
+                    if let Some(close_rel) = input[i + rel_end + 1..].to_lowercase().find("[/img]") {
+                        flush(&mut buf, &mut out, &style);
+                        let url = input[i + rel_end + 1..i + rel_end + 1 + close_rel].trim().to_string();
+                        out.push(BbSegment::InlineImage {
+                            id_or_url: url,
+                            alt: String::new(),
+                        });
+                        i = i + rel_end + 1 + close_rel + "[/img]".len();
+                        continue;
+                    }
+                }
+
+                if let Some(img_id) = tag_raw.strip_prefix("img=").or_else(|| tag_raw.strip_prefix("IMG=")) {
+                    if let Some(close_rel) = input[i + rel_end + 1..].to_lowercase().find("[/img]") {
+                        flush(&mut buf, &mut out, &style);
+                        let alt = input[i + rel_end + 1..i + rel_end + 1 + close_rel].trim().to_string();
+                        out.push(BbSegment::InlineImage {
+                            id_or_url: img_id.trim().to_string(),
+                            alt,
+                        });
+                        i = i + rel_end + 1 + close_rel + "[/img]".len();
+                        continue;
+                    }
+                }
+
+                if let Some(col_title) = tag_raw.strip_prefix("collapse=").or_else(|| tag_raw.strip_prefix("COLLAPSE=")) {
+                    if let Some(close_rel) = find_matching_close_tag(&input[i + rel_end + 1..], "[collapse=", "[/collapse]") {
+                        flush(&mut buf, &mut out, &style);
+                        let body = input[i + rel_end + 1..i + rel_end + 1 + close_rel].to_string();
+                        out.push(BbSegment::Collapse {
+                            title: col_title.trim().to_string(),
+                            body,
+                        });
+                        i = i + rel_end + 1 + close_rel + "[/collapse]".len();
+                        continue;
+                    }
+                }
+
+                if tag_lower == "quote" {
+                    if let Some(close_rel) = find_matching_close_tag(&input[i + rel_end + 1..], "[quote]", "[/quote]") {
+                        flush(&mut buf, &mut out, &style);
+                        let body = input[i + rel_end + 1..i + rel_end + 1 + close_rel].to_string();
+                        out.push(BbSegment::Quote(body));
+                        i = i + rel_end + 1 + close_rel + "[/quote]".len();
                         continue;
                     }
                 }
@@ -363,6 +466,32 @@ pub fn parse_bbcode_styled(raw: &str, base_italic: bool) -> Vec<BbSegment> {
                         style.sub = false;
                         true
                     }
+                    "big" => {
+                        flush(&mut buf, &mut out, &style);
+                        style.big = true;
+                        true
+                    }
+                    "/big" => {
+                        flush(&mut buf, &mut out, &style);
+                        style.big = false;
+                        true
+                    }
+                    "small" => {
+                        flush(&mut buf, &mut out, &style);
+                        style.small = true;
+                        true
+                    }
+                    "/small" => {
+                        flush(&mut buf, &mut out, &style);
+                        style.small = false;
+                        true
+                    }
+                    "left" | "/left" | "center" | "/center" | "right" | "/right" | "justify"
+                    | "/justify" | "indent" | "/indent" => {
+                        flush(&mut buf, &mut out, &style);
+                        buf.push('\n');
+                        true
+                    }
                     "/color" => {
                         flush(&mut buf, &mut out, &style);
                         style.color = None;
@@ -418,6 +547,18 @@ pub fn render_bbcode_styled(
     my_character: &str,
     flags_lookup: &dyn Fn(&str) -> UserMenuFlags,
 ) -> Option<BbAction> {
+    render_bbcode_full(ui, raw, show_eicons, base_italic, None, my_character, flags_lookup)
+}
+
+pub fn render_bbcode_full(
+    ui: &mut Ui,
+    raw: &str,
+    show_eicons: bool,
+    base_italic: bool,
+    inlines: Option<&Value>,
+    my_character: &str,
+    flags_lookup: &dyn Fn(&str) -> UserMenuFlags,
+) -> Option<BbAction> {
     let segments = parse_bbcode_styled(raw, base_italic);
     let mut action = None;
     let mut menu_action = None;
@@ -434,6 +575,8 @@ pub fn render_bbcode_styled(
                     strike,
                     sup,
                     sub,
+                    big,
+                    small,
                     color,
                 } => {
                     if sup || sub {
@@ -476,6 +619,11 @@ pub fn render_bbcode_styled(
                         if strike {
                             rt = rt.strikethrough();
                         }
+                        if big {
+                            rt = rt.size(ui.text_style_height(&egui::TextStyle::Body) * 1.28);
+                        } else if small {
+                            rt = rt.small();
+                        }
                         if let Some(c) = color {
                             rt = rt.color(c);
                         }
@@ -516,6 +664,30 @@ pub fn render_bbcode_styled(
                         action = Some(BbAction::JoinChannel(channel_id));
                     }
                 }
+                BbSegment::Icon(name) => {
+                    let url = format!(
+                        "https://static.f-list.net/images/avatar/{}.png",
+                        name.to_lowercase().replace(' ', "%20")
+                    );
+                    let resp = ui
+                        .add(
+                            egui::Image::new(url)
+                                .fit_to_exact_size(Vec2::splat(24.0))
+                                .rounding(3.0)
+                                .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text(&name);
+                    attach_user_context_menu(
+                        &resp,
+                        &name,
+                        my_character,
+                        flags_lookup(&name),
+                        &mut menu_action,
+                    );
+                    if resp.clicked() {
+                        action = Some(BbAction::OpenProfile(name));
+                    }
+                }
                 BbSegment::Eicon(name) => {
                     if show_eicons {
                         let url = format!(
@@ -531,6 +703,82 @@ pub fn render_bbcode_styled(
                     } else {
                         ui.label(format!(":{name}:"));
                     }
+                }
+                BbSegment::InlineImage { id_or_url, alt } => {
+                    let resolved_url = inlines
+                        .and_then(|map| map.get(&id_or_url))
+                        .and_then(|entry| {
+                            let h = entry.get("hash").and_then(|v| v.as_str())?;
+                            let ext = entry.get("extension").and_then(|v| v.as_str())?;
+                            if h.len() >= 4 {
+                                Some(format!(
+                                    "https://static.f-list.net/images/charinline/{}/{}/{}.{}",
+                                    &h[0..2],
+                                    &h[2..4],
+                                    h,
+                                    ext
+                                ))
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| {
+                            if id_or_url.starts_with("http://") || id_or_url.starts_with("https://") {
+                                Some(id_or_url.clone())
+                            } else {
+                                None
+                            }
+                        });
+
+                    if let Some(url) = resolved_url {
+                        let resp = ui.add(
+                            egui::Image::new(url)
+                                .max_width(460.0)
+                                .max_height(380.0)
+                                .rounding(6.0),
+                        );
+                        if !alt.is_empty() {
+                            resp.on_hover_text(alt);
+                        }
+                    } else if !alt.is_empty() {
+                        ui.label(format!("[Image: {alt}]"));
+                    }
+                }
+                BbSegment::Collapse { title, body } => {
+                    ui.end_row();
+                    egui::CollapsingHeader::new(RichText::new(title).strong())
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            if let Some(act) = render_bbcode_full(
+                                ui,
+                                &body,
+                                show_eicons,
+                                base_italic,
+                                inlines,
+                                my_character,
+                                flags_lookup,
+                            ) {
+                                action = Some(act);
+                            }
+                        });
+                }
+                BbSegment::Quote(body) => {
+                    ui.end_row();
+                    egui::Frame::group(ui.style())
+                        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                        .show(ui, |ui| {
+                            if let Some(act) = render_bbcode_full(
+                                ui,
+                                &body,
+                                show_eicons,
+                                base_italic,
+                                inlines,
+                                my_character,
+                                flags_lookup,
+                            ) {
+                                action = Some(act);
+                            }
+                        });
                 }
                 BbSegment::Spoiler(inner) => {
                     ui.label(RichText::new(format!("[Spoiler: {inner}]")).weak())
@@ -568,6 +816,8 @@ mod tests {
                 strike: false,
                 sup: false,
                 sub: false,
+                big: false,
+                small: false,
                 color: Some(Color32::from_rgb(235, 77, 75)),
             }]
         );
@@ -578,6 +828,37 @@ mod tests {
         let segs = parse_bbcode("[sup]sub[/sup] [sub]Sup[/sub]");
         assert!(matches!(&segs[0], BbSegment::Text { text, sup: true, sub: false, .. } if text == "sub"));
         assert!(matches!(&segs[2], BbSegment::Text { text, sup: false, sub: true, .. } if text == "Sup"));
+    }
+
+    #[test]
+    fn parses_inline_img_and_collapse() {
+        let segs = parse_bbcode("[img=123]My Pic[/img] [collapse=Details]Hi[/collapse]");
+        assert_eq!(
+            segs[0],
+            BbSegment::InlineImage {
+                id_or_url: "123".to_string(),
+                alt: "My Pic".to_string(),
+            }
+        );
+        assert_eq!(
+            segs[2],
+            BbSegment::Collapse {
+                title: "Details".to_string(),
+                body: "Hi".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_nested_collapses() {
+        let segs = parse_bbcode("[collapse=A][collapse=B]Inner[/collapse][/collapse]");
+        assert_eq!(
+            segs,
+            vec![BbSegment::Collapse {
+                title: "A".to_string(),
+                body: "[collapse=B]Inner[/collapse]".to_string(),
+            }]
+        );
     }
 
     #[test]

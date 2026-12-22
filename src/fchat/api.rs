@@ -58,7 +58,7 @@ pub struct LoginResult {
     pub account: String,
     pub characters: Vec<String>,
     pub default_character: String,
-    pub friends: Vec<String>,
+    pub friends: Vec<FriendEntry>,
     pub bookmarks: Vec<String>,
 }
 
@@ -98,12 +98,7 @@ pub async fn get_api_ticket(account: &str, password: &str) -> Result<LoginResult
         .default_character
         .unwrap_or_else(|| characters.first().cloned().unwrap_or_default());
 
-    let friends = data
-        .friends
-        .unwrap_or_default()
-        .into_iter()
-        .map(|f| f.dest_name)
-        .collect();
+    let friends = data.friends.unwrap_or_default();
 
     let bookmarks = data
         .bookmarks
