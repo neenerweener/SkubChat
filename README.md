@@ -17,19 +17,22 @@ Requirements
 
 Quick Start
 
-1. Download the code:bash
+1. Download the code:
+```bash
 git clone https://github.com/neenerweener/SkubChat.git
 cd SkubChat
-Use code with caution.
-2. Run the app:bash
+```
+2. Run the app:
+```bash
 cargo run
-Use code with caution.
-3. Build a standalone .exe (optional):bash
+```
+3. Build a standalone .exe (optional):
+```bash
 cargo build --release
-Use code with caution.
-(The finished app will be saved at target/release/skub-chat-pure-rust.exe.)
+```
+(The finished app will be saved at `target/release/SkubChat.exe`.)
 
 Where Data is Saved
 
-• Standard Mode: Saved in %APPDATA%\horizon-rust (includes login info, settings, and chat logs).
-• Portable Mode: Create a folder named horizon-data in the same folder as the .exe to store all your settings and logs locally instead.
+• Standard Mode: Saved in `%APPDATA%\horizon-rust` (includes login info, settings, and chat logs).
+• Portable Mode: Create a folder named `horizon-data` in the same folder as the `.exe` to store all your settings and logs locally instead.

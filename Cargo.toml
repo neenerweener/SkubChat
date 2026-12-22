@@ -1,7 +1,7 @@
 [package]
-name = "skub-chat-pure-rust"
+name = "SkubChat"
 version = "1.0.1"
-description = "Skub-Chat (Pure Rust)"
+description = "SkubChat"
 edition = "2021"
 
 [dependencies]

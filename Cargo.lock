@@ -3,6 +3,26 @@
 version = 4
 
 [[package]]
+name = "SkubChat"
+version = "1.0.1"
+dependencies = [
+ "chrono",
+ "dirs",
+ "eframe",
+ "egui",
+ "egui_extras",
+ "futures-util",
+ "image",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "url",
+ "windows 0.58.0",
+]
+
+[[package]]
 name = "ab_glyph"
 version = "0.2.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3777,26 +3797,6 @@ name = "siphasher"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
-
-[[package]]
-name = "skub-chat-pure-rust"
-version = "1.0.1"
-dependencies = [
- "chrono",
- "dirs",
- "eframe",
- "egui",
- "egui_extras",
- "futures-util",
- "image",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tokio-tungstenite",
- "url",
- "windows 0.58.0",
-]
 
 [[package]]
 name = "slab"
