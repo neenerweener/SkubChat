@@ -1,0 +1,5 @@
+target/
+horizon-data/
+*.log
+.DS_Store
+Thumbs.db

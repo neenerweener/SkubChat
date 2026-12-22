@@ -1,0 +1,2852 @@
+use crate::bbcode::{
+    attach_user_context_menu, bold_family, render_bbcode, render_bbcode_styled, BbAction,
+    UserMenuAction, UserMenuFlags,
+};
+use crate::fchat::api::{self, LoginResult, MemoData};
+use crate::fchat::protocol::{FChatEvent, WsConnection};
+use crate::storage::{self, AppSettings, LogEntry, SavedAccount};
+use crate::video_bg::VideoBgPlayer;
+use chrono::Local;
+use egui::{Color32, RichText, ScrollArea, Stroke, Vec2};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::mpsc;
+
+#[derive(Clone, PartialEq, Eq)]
+enum View {
+    Login,
+    Characters,
+    Chat,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum ActiveTab {
+    Console,
+    Channel(String),
+    Pm(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Both,
+    Chat,
+    Ads,
+}
+
+#[derive(Clone)]
+struct OnlineUser {
+    gender: String,
+    status: String,
+    statusmsg: String,
+}
+
+#[derive(Clone)]
+struct ChatMessage {
+    timestamp: String,
+    sender: String,
+    message: String,
+    msg_type: String,
+    mention: bool,
+}
+
+struct ChannelState {
+    id: String,
+    title: String,
+    topic: String,
+    topic_collapsed: bool,
+    sending_ads: bool,
+    users: HashSet<String>,
+    messages: Vec<ChatMessage>,
+    unread: usize,
+    view_mode: ViewMode,
+}
+
+struct PmState {
+    name: String,
+    messages: Vec<ChatMessage>,
+    unread: usize,
+    typing: String,
+}
+
+#[derive(Clone)]
+struct ChannelSummary {
+    name: String,
+    title: String,
+    characters: u64,
+}
+
+enum ModalState {
+    Channels {
+        tab_open: bool,
+        filter: String,
+    },
+    Profile {
+        name: String,
+        loading: bool,
+        error: Option<String>,
+        data: Option<Value>,
+        tab_images: bool,
+        image_index: usize,
+    },
+    Status {
+        status: String,
+        statusmsg: String,
+    },
+    Settings {
+        font_size: u32,
+        panel_opacity: u32,
+        bubble_opacity: u32,
+        log_history_limit: usize,
+        bg_url: String,
+        bg_volume: u32,
+        show_avatars: bool,
+        show_eicons: bool,
+        log_messages: bool,
+        highlights: String,
+    },
+    Memo {
+        name: String,
+        target_id: Option<String>,
+        note: String,
+        loading: bool,
+        saving: bool,
+        error: Option<String>,
+    },
+    Report {
+        target: String,
+        tab_label: String,
+        tab_name: String,
+        log_json: String,
+        reason: String,
+        submitting: bool,
+        error: Option<String>,
+    },
+}
+
+enum BgResult {
+    Login(Result<LoginResult, String>),
+    Connected(Result<(), String>),
+    Profile(String, Result<Value, String>),
+    MemoLoaded(String, Result<MemoData, String>),
+    MemoSaved(String, Result<String, String>),
+    BookmarkToggled(String, bool, Result<(), String>),
+    ReportSubmitted {
+        target: String,
+        tab_name: String,
+        report_msg: String,
+        res: Result<i64, String>,
+    },
+}
+
+pub struct SkubChatApp {
+    rt: tokio::runtime::Runtime,
+    ws: WsConnection,
+    event_tx: mpsc::Sender<FChatEvent>,
+    event_rx: mpsc::Receiver<FChatEvent>,
+    bg_tx: mpsc::Sender<BgResult>,
+    bg_rx: mpsc::Receiver<BgResult>,
+
+    view: View,
+    account_input: String,
+    password_input: String,
+    saved_accounts: Vec<SavedAccount>,
+    selected_saved_idx: Option<usize>,
+
+    account: String,
+    ticket: String,
+    characters: Vec<String>,
+    selected_character: String,
+    character: String,
+    my_status: String,
+    my_statusmsg: String,
+
+    loading: bool,
+    error: Option<String>,
+
+    online_users: HashMap<String, OnlineUser>,
+    bookmarks: HashSet<String>,
+    ignored: HashSet<String>,
+    public_channels: Vec<ChannelSummary>,
+    private_channels: Vec<ChannelSummary>,
+    joined_channels: BTreeMap<String, ChannelState>,
+    pm_conversations: BTreeMap<String, PmState>,
+    console_messages: Vec<ChatMessage>,
+
+    active_tab: ActiveTab,
+    chat_input: String,
+    preview_bbcode: bool,
+    settings: AppSettings,
+    video_bg: VideoBgPlayer,
+    modal: Option<ModalState>,
+}
+
+impl SkubChatApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let (event_tx, event_rx) = mpsc::channel();
+        let (bg_tx, bg_rx) = mpsc::channel();
+        let settings = storage::load_settings();
+        let saved_accounts = storage::load_saved_accounts();
+
+        let app = Self {
+            rt,
+            ws: WsConnection::new(),
+            event_tx,
+            event_rx,
+            bg_tx,
+            bg_rx,
+            view: View::Login,
+            account_input: String::new(),
+            password_input: String::new(),
+            saved_accounts,
+            selected_saved_idx: None,
+            account: String::new(),
+            ticket: String::new(),
+            characters: Vec::new(),
+            selected_character: String::new(),
+            character: String::new(),
+            my_status: "online".to_string(),
+            my_statusmsg: String::new(),
+            loading: false,
+            error: None,
+            online_users: HashMap::new(),
+            bookmarks: HashSet::new(),
+            ignored: HashSet::new(),
+            public_channels: Vec::new(),
+            private_channels: Vec::new(),
+            joined_channels: BTreeMap::new(),
+            pm_conversations: BTreeMap::new(),
+            console_messages: Vec::new(),
+            active_tab: ActiveTab::Console,
+            chat_input: String::new(),
+            preview_bbcode: false,
+            settings,
+            video_bg: VideoBgPlayer::new(),
+            modal: None,
+        };
+
+        // Load Windows Unicode, Emoji, and true Bold fonts
+        let mut fonts = egui::FontDefinitions::default();
+        let mut bold_chain = Vec::new();
+        if let Ok(bold_bytes) = std::fs::read("C:\\Windows\\Fonts\\segoeuib.ttf") {
+            fonts
+                .font_data
+                .insert("segoeui_bold".to_string(), egui::FontData::from_owned(bold_bytes));
+            bold_chain.push("segoeui_bold".to_string());
+        }
+        for (idx, path) in [
+            "C:\\Windows\\Fonts\\segoeui.ttf",
+            "C:\\Windows\\Fonts\\seguisym.ttf",
+            "C:\\Windows\\Fonts\\seguiemj.ttf",
+        ]
+        .iter()
+        .enumerate()
+        {
+            if let Ok(bytes) = std::fs::read(path) {
+                let name = format!("win_fallback_{idx}");
+                fonts
+                    .font_data
+                    .insert(name.clone(), egui::FontData::from_owned(bytes));
+                if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                    fam.push(name.clone());
+                }
+                bold_chain.push(name);
+            }
+        }
+        if let Some(prop_default) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+            for f in prop_default {
+                if !bold_chain.contains(&f) {
+                    bold_chain.push(f);
+                }
+            }
+        }
+        fonts.families.insert(bold_family(), bold_chain);
+        cc.egui_ctx.set_fonts(fonts);
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::from_rgb(24, 26, 32);
+        visuals.window_fill = Color32::from_rgb(30, 33, 40);
+        visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
+        visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
+        visuals.widgets.active.rounding = egui::Rounding::same(6.0);
+        cc.egui_ctx.set_visuals(visuals);
+        app.apply_font_size(&cc.egui_ctx);
+        app
+    }
+
+    fn apply_font_size(&self, ctx: &egui::Context) {
+        let mut style = (*ctx.style()).clone();
+        let base = self.settings.font_size.clamp(10, 24) as f32;
+        style.text_styles.insert(
+            egui::TextStyle::Body,
+            egui::FontId::proportional(base),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Button,
+            egui::FontId::proportional(base),
+        );
+        ctx.set_style(style);
+    }
+
+    fn now_time() -> String {
+        Local::now().format("%H:%M").to_string()
+    }
+
+    fn gender_color(gender: &str) -> Color32 {
+        match gender {
+            "Male" => Color32::from_rgb(102, 153, 255),
+            "Female" => Color32::from_rgb(255, 102, 153),
+            "Herm" => Color32::from_rgb(155, 89, 182),
+            "Male-Herm" => Color32::from_rgb(0, 127, 255),
+            "Shemale" => Color32::from_rgb(204, 102, 255),
+            "Cunt-boy" => Color32::from_rgb(51, 204, 153),
+            "Transgender" => Color32::from_rgb(255, 153, 51),
+            _ => Color32::from_rgb(190, 190, 190),
+        }
+    }
+
+    fn status_color(status: &str) -> Color32 {
+        match status {
+            "online" => Color32::from_rgb(59, 165, 93),
+            "looking" => Color32::from_rgb(88, 101, 242),
+            "busy" => Color32::from_rgb(250, 166, 26),
+            "away" => Color32::from_rgb(235, 69, 158),
+            "dnd" => Color32::from_rgb(237, 66, 69),
+            "idle" => Color32::from_rgb(240, 178, 50),
+            "crown" => Color32::from_rgb(255, 215, 0),
+            _ => Color32::from_rgb(116, 127, 141),
+        }
+    }
+
+    fn avatar_url(name: &str) -> String {
+        format!(
+            "https://static.f-list.net/images/avatar/{}.png",
+            name.trim().to_lowercase().replace(' ', "%20")
+        )
+    }
+
+    fn browser_profile_url(name: &str) -> String {
+        let mut u = url::Url::parse("https://www.f-list.net/c/").expect("valid base url");
+        if let Ok(mut segs) = u.path_segments_mut() {
+            segs.pop_if_empty();
+            segs.push(name.trim());
+        }
+        let mut s = u.to_string();
+        if !s.ends_with('/') {
+            s.push('/');
+        }
+        s
+    }
+
+    fn is_user_ads_hidden(&self, name: &str) -> bool {
+        self.settings
+            .hidden_ads_users
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(name))
+    }
+
+    fn is_user_ignored(&self, name: &str) -> bool {
+        self.ignored.iter().any(|u| u.eq_ignore_ascii_case(name))
+    }
+
+    fn is_user_bookmarked(&self, name: &str) -> bool {
+        self.bookmarks.contains(&name.to_lowercase())
+    }
+
+    fn user_menu_flags(&self, name: &str) -> UserMenuFlags {
+        UserMenuFlags {
+            is_bookmarked: self.is_user_bookmarked(name),
+            is_ignored: self.is_user_ignored(name),
+            is_ads_hidden: self.is_user_ads_hidden(name),
+        }
+    }
+
+    fn ensure_pm_open(&mut self, peer: &str, switch_to: bool) {
+        let trimmed = peer.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.pm_conversations.contains_key(trimmed) {
+            let history: Vec<ChatMessage> =
+                if self.settings.log_messages && !self.character.is_empty() {
+                    storage::read_logs(
+                        &self.character,
+                        trimmed,
+                        self.settings.log_history_limit.max(20),
+                    )
+                    .into_iter()
+                    .map(|e| ChatMessage {
+                        timestamp: e.timestamp,
+                        sender: e.sender,
+                        message: e.message,
+                        msg_type: e.msg_type,
+                        mention: false,
+                    })
+                    .collect()
+                } else {
+                    Vec::new()
+                };
+            self.pm_conversations.insert(
+                trimmed.to_string(),
+                PmState {
+                    name: trimmed.to_string(),
+                    messages: history,
+                    unread: 0,
+                    typing: String::new(),
+                },
+            );
+        }
+        if switch_to {
+            if let Some(pm) = self.pm_conversations.get_mut(trimmed) {
+                pm.unread = 0;
+            }
+            self.active_tab = ActiveTab::Pm(trimmed.to_string());
+        }
+    }
+
+    fn execute_user_menu_action(&mut self, ctx: &egui::Context, act: UserMenuAction) {
+        match act {
+            UserMenuAction::ViewConversation(user) => {
+                self.ensure_pm_open(&user, true);
+            }
+            UserMenuAction::OpenConversation(user) => {
+                self.ensure_pm_open(&user, false);
+            }
+            UserMenuAction::OpenBrowserProfile(user) => {
+                let url = Self::browser_profile_url(&user);
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+            UserMenuAction::ViewMemo(user) => {
+                self.modal = Some(ModalState::Memo {
+                    name: user.clone(),
+                    target_id: None,
+                    note: String::new(),
+                    loading: true,
+                    saving: false,
+                    error: None,
+                });
+                let tx = self.bg_tx.clone();
+                let account = self.account.clone();
+                let ticket = self.ticket.clone();
+                let ctx_c = ctx.clone();
+                self.rt.spawn(async move {
+                    let res = api::get_character_memo(&account, &ticket, &user).await;
+                    let _ = tx.send(BgResult::MemoLoaded(user, res));
+                    ctx_c.request_repaint();
+                });
+            }
+            UserMenuAction::ToggleBookmark(user) => {
+                let currently_bookmarked = self.is_user_bookmarked(&user);
+                let new_state = !currently_bookmarked;
+                if new_state {
+                    self.bookmarks.insert(user.to_lowercase());
+                } else {
+                    self.bookmarks.remove(&user.to_lowercase());
+                }
+                let tx = self.bg_tx.clone();
+                let account = self.account.clone();
+                let ticket = self.ticket.clone();
+                let ctx_c = ctx.clone();
+                self.rt.spawn(async move {
+                    let res = if new_state {
+                        api::add_bookmark(&account, &ticket, &user).await.map(|_| ())
+                    } else {
+                        api::remove_bookmark(&account, &ticket, &user).await.map(|_| ())
+                    };
+                    let _ = tx.send(BgResult::BookmarkToggled(user, new_state, res));
+                    ctx_c.request_repaint();
+                });
+            }
+            UserMenuAction::ToggleHideAds(user) => {
+                if self.is_user_ads_hidden(&user) {
+                    self.settings
+                        .hidden_ads_users
+                        .retain(|u| !u.eq_ignore_ascii_case(&user));
+                    self.add_console(format!("Unhid roleplay ads from {user}."));
+                } else {
+                    self.settings.hidden_ads_users.push(user.clone());
+                    self.add_console(format!("Hid roleplay ads from {user}."));
+                }
+                let _ = storage::save_settings(&self.settings);
+            }
+            UserMenuAction::ToggleIgnore(user) => {
+                if self.is_user_ignored(&user) {
+                    self.ignored.retain(|u| !u.eq_ignore_ascii_case(&user));
+                    self.send_cmd("IGN", Some(json!({ "action": "delete", "character": user })));
+                } else {
+                    self.ignored.insert(user.clone());
+                    self.send_cmd("IGN", Some(json!({ "action": "add", "character": user })));
+                }
+            }
+            UserMenuAction::ReportUser(user) => {
+                let (tab_label, tab_name, msgs): (String, String, Vec<String>) =
+                    match &self.active_tab {
+                        ActiveTab::Channel(id) => {
+                            let title = self
+                                .joined_channels
+                                .get(id)
+                                .map(|c| c.title.clone())
+                                .unwrap_or_else(|| id.clone());
+                            let lines = self
+                                .joined_channels
+                                .get(id)
+                                .map(|c| {
+                                    c.messages
+                                        .iter()
+                                        .map(|m| format!("[{}] {}: {}", m.timestamp, m.sender, m.message))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            (format!("{title} ({id})"), title, lines)
+                        }
+                        ActiveTab::Pm(peer) => {
+                            let lines = self
+                                .pm_conversations
+                                .get(peer)
+                                .map(|p| {
+                                    p.messages
+                                        .iter()
+                                        .map(|m| format!("[{}] {}: {}", m.timestamp, m.sender, m.message))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            (format!("Conversation with {peer}"), peer.clone(), lines)
+                        }
+                        ActiveTab::Console => (
+                            "Console".to_string(),
+                            "Console".to_string(),
+                            self.console_messages
+                                .iter()
+                                .map(|m| format!("[{}] {}: {}", m.timestamp, m.sender, m.message))
+                                .collect(),
+                        ),
+                    };
+                let log_json = serde_json::to_string(&msgs).unwrap_or_else(|_| "[]".to_string());
+                self.modal = Some(ModalState::Report {
+                    target: user,
+                    tab_label,
+                    tab_name,
+                    log_json,
+                    reason: String::new(),
+                    submitting: false,
+                    error: None,
+                });
+            }
+        }
+    }
+
+    fn add_console(&mut self, msg: impl Into<String>) {
+        self.console_messages.push(ChatMessage {
+            timestamp: Self::now_time(),
+            sender: "System".to_string(),
+            message: msg.into(),
+            msg_type: "system".to_string(),
+            mention: false,
+        });
+        if self.console_messages.len() > 200 {
+            self.console_messages.remove(0);
+        }
+    }
+
+    fn check_mention(&self, text: &str) -> bool {
+        let lower = text.to_lowercase();
+        if !self.character.is_empty() && lower.contains(&self.character.to_lowercase()) {
+            return true;
+        }
+        self.settings
+            .highlight_words
+            .iter()
+            .any(|w| !w.is_empty() && lower.contains(&w.to_lowercase()))
+    }
+
+    fn push_channel_msg(&mut self, ch_id: &str, msg: ChatMessage) {
+        let is_active = self.active_tab == ActiveTab::Channel(ch_id.to_string());
+        if self.settings.log_messages && !self.character.is_empty() {
+            let _ = storage::append_log(
+                &self.character,
+                ch_id,
+                &LogEntry {
+                    timestamp: msg.timestamp.clone(),
+                    sender: msg.sender.clone(),
+                    message: msg.message.clone(),
+                    msg_type: msg.msg_type.clone(),
+                },
+            );
+        }
+        let limit = self.settings.log_history_limit.max(20);
+        if let Some(ch) = self.joined_channels.get_mut(ch_id) {
+            ch.messages.push(msg);
+            while ch.messages.len() > limit {
+                ch.messages.remove(0);
+            }
+            if !is_active {
+                ch.unread += 1;
+            }
+        }
+    }
+
+    fn push_pm_msg(&mut self, peer: &str, msg: ChatMessage) {
+        let is_active = self.active_tab == ActiveTab::Pm(peer.to_string());
+        if self.settings.log_messages && !self.character.is_empty() {
+            let _ = storage::append_log(
+                &self.character,
+                peer,
+                &LogEntry {
+                    timestamp: msg.timestamp.clone(),
+                    sender: msg.sender.clone(),
+                    message: msg.message.clone(),
+                    msg_type: msg.msg_type.clone(),
+                },
+            );
+        }
+        let pm = self
+            .pm_conversations
+            .entry(peer.to_string())
+            .or_insert_with(|| PmState {
+                name: peer.to_string(),
+                messages: Vec::new(),
+                unread: 0,
+                typing: String::new(),
+            });
+        let limit = self.settings.log_history_limit.max(20);
+        pm.typing.clear();
+        pm.messages.push(msg);
+        while pm.messages.len() > limit {
+            pm.messages.remove(0);
+        }
+        if !is_active {
+            pm.unread += 1;
+        }
+    }
+
+    fn send_cmd(&self, cmd: &str, data: Option<Value>) {
+        let ws = self.ws.clone();
+        let cmd = cmd.to_string();
+        self.rt.spawn(async move {
+            let _ = ws.send_raw(&cmd, data).await;
+        });
+    }
+
+    fn start_login(&mut self, account: String, password: String) {
+        self.loading = true;
+        self.error = None;
+        let tx = self.bg_tx.clone();
+        self.rt.spawn(async move {
+            let res = api::get_api_ticket(&account, &password).await;
+            let _ = tx.send(BgResult::Login(res));
+        });
+    }
+
+    fn start_connect(&mut self, ctx: &egui::Context, char_name: String) {
+        self.loading = true;
+        self.error = None;
+        self.character = char_name.clone();
+        let ws = self.ws.clone();
+        let event_tx = self.event_tx.clone();
+        let bg_tx = self.bg_tx.clone();
+        let ctx = ctx.clone();
+        let account = self.account.clone();
+        let ticket = self.ticket.clone();
+        self.rt.spawn(async move {
+            let res = ws.connect(event_tx, ctx.clone(), account, ticket, char_name).await;
+            let _ = bg_tx.send(BgResult::Connected(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_profile(&mut self, name: String) {
+        if name.is_empty() || name == "System" || name == "Dice" {
+            return;
+        }
+        self.modal = Some(ModalState::Profile {
+            name: name.clone(),
+            loading: true,
+            error: None,
+            data: None,
+            tab_images: false,
+            image_index: 0,
+        });
+        let tx = self.bg_tx.clone();
+        let account = self.account.clone();
+        let ticket = self.ticket.clone();
+        self.rt.spawn(async move {
+            let res = api::fetch_character_data(&account, &ticket, &name).await;
+            let _ = tx.send(BgResult::Profile(name, res));
+        });
+    }
+
+    fn poll_async(&mut self) {
+        while let Ok(msg) = self.bg_rx.try_recv() {
+            match msg {
+                BgResult::Login(Ok(res)) => {
+                    self.loading = false;
+                    self.account = res.account.clone();
+                    self.ticket = res.ticket;
+                    self.characters = res.characters;
+                    self.bookmarks = res
+                        .bookmarks
+                        .into_iter()
+                        .map(|b| b.to_lowercase())
+                        .collect();
+                    self.selected_character = if !res.default_character.is_empty() {
+                        res.default_character.clone()
+                    } else {
+                        self.characters.first().cloned().unwrap_or_default()
+                    };
+                    let _ = storage::save_account(SavedAccount {
+                        account: res.account,
+                        password: self.password_input.clone(),
+                        last_character: Some(self.selected_character.clone()),
+                    });
+                    self.saved_accounts = storage::load_saved_accounts();
+                    self.view = View::Characters;
+                }
+                BgResult::Login(Err(err)) => {
+                    self.loading = false;
+                    self.error = Some(err);
+                }
+                BgResult::Connected(Ok(())) => {
+                    self.loading = false;
+                }
+                BgResult::Connected(Err(err)) => {
+                    self.loading = false;
+                    self.error = Some(err);
+                }
+                BgResult::Profile(name, res) => {
+                    if let Some(ModalState::Profile {
+                        name: cur_name,
+                        loading,
+                        error,
+                        data,
+                        ..
+                    }) = &mut self.modal
+                    {
+                        if *cur_name == name {
+                            *loading = false;
+                            match res {
+                                Ok(val) => *data = Some(val),
+                                Err(e) => *error = Some(e),
+                            }
+                        }
+                    }
+                }
+                BgResult::MemoLoaded(name, res) => {
+                    if let Some(ModalState::Memo {
+                        name: cur_name,
+                        target_id,
+                        note,
+                        loading,
+                        error,
+                        ..
+                    }) = &mut self.modal
+                    {
+                        if *cur_name == name {
+                            *loading = false;
+                            match res {
+                                Ok(memo) => {
+                                    *target_id = Some(memo.id);
+                                    *note = memo.note;
+                                }
+                                Err(e) => *error = Some(e),
+                            }
+                        }
+                    }
+                }
+                BgResult::MemoSaved(name, res) => {
+                    let mut saved_ok = false;
+                    if let Some(ModalState::Memo {
+                        name: cur_name,
+                        saving,
+                        error,
+                        ..
+                    }) = &mut self.modal
+                    {
+                        if *cur_name == name {
+                            *saving = false;
+                            match res {
+                                Ok(_) => saved_ok = true,
+                                Err(e) => *error = Some(e),
+                            }
+                        }
+                    }
+                    if saved_ok {
+                        self.modal = None;
+                        self.add_console(format!("Saved memo for {name}."));
+                    }
+                }
+                BgResult::BookmarkToggled(user, added, res) => match res {
+                    Ok(()) => {
+                        self.add_console(format!(
+                            "{} {}.",
+                            if added { "Bookmarked" } else { "Unbookmarked" },
+                            user
+                        ));
+                    }
+                    Err(err) => {
+                        if added {
+                            self.bookmarks.remove(&user.to_lowercase());
+                        } else {
+                            self.bookmarks.insert(user.to_lowercase());
+                        }
+                        self.add_console(format!("Bookmark error for {user}: {err}"));
+                    }
+                },
+                BgResult::ReportSubmitted {
+                    target,
+                    tab_name,
+                    report_msg,
+                    res,
+                } => match res {
+                    Ok(log_id) => {
+                        self.send_cmd(
+                            "SFC",
+                            Some(json!({
+                                "action": "report",
+                                "logid": log_id,
+                                "report": report_msg,
+                                "tab": tab_name
+                            })),
+                        );
+                        self.modal = None;
+                        self.add_console(format!("Submitted moderator report for {target}."));
+                    }
+                    Err(err) => {
+                        if let Some(ModalState::Report {
+                            target: cur_t,
+                            submitting,
+                            error,
+                            ..
+                        }) = &mut self.modal
+                        {
+                            if *cur_t == target {
+                                *submitting = false;
+                                *error = Some(err);
+                            }
+                        }
+                    }
+                },
+            }
+        }
+
+        while let Ok(ev) = self.event_rx.try_recv() {
+            self.handle_fchat_event(ev);
+        }
+    }
+
+    fn handle_fchat_event(&mut self, ev: FChatEvent) {
+        let data = ev.data;
+        match ev.cmd.as_str() {
+            "IDN" => {
+                self.view = View::Chat;
+                let char_name = data
+                    .get("character")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&self.character)
+                    .to_string();
+                self.add_console(format!("Identified as {char_name}"));
+                self.send_cmd("CHA", None);
+                self.send_cmd("ORS", None);
+                for ch_id in self.settings.pinned_channels.clone() {
+                    self.send_cmd("JCH", Some(json!({ "channel": ch_id })));
+                }
+                for peer in self.settings.pinned_pms.clone() {
+                    self.ensure_pm_open(&peer, false);
+                }
+            }
+            "CON" => {
+                let count = data.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                self.add_console(format!("Connected. {count} users online."));
+            }
+            "NLN" => {
+                if let Some(id) = data.get("identity").and_then(|v| v.as_str()) {
+                    let gender = data.get("gender").and_then(|v| v.as_str()).unwrap_or("None").to_string();
+                    let status = data.get("status").and_then(|v| v.as_str()).unwrap_or("online").to_string();
+                    self.online_users.insert(
+                        id.to_string(),
+                        OnlineUser {
+                            gender,
+                            status,
+                            statusmsg: String::new(),
+                        },
+                    );
+                }
+            }
+            "FLN" => {
+                if let Some(ch) = data.get("character").and_then(|v| v.as_str()) {
+                    self.online_users.remove(ch);
+                    for room in self.joined_channels.values_mut() {
+                        room.users.remove(ch);
+                    }
+                }
+            }
+            "STA" => {
+                if let Some(ch) = data.get("character").and_then(|v| v.as_str()) {
+                    let status = data.get("status").and_then(|v| v.as_str()).unwrap_or("online").to_string();
+                    let statusmsg = data.get("statusmsg").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let entry = self.online_users.entry(ch.to_string()).or_insert(OnlineUser {
+                        gender: "None".to_string(),
+                        status: status.clone(),
+                        statusmsg: statusmsg.clone(),
+                    });
+                    entry.status = status.clone();
+                    entry.statusmsg = statusmsg.clone();
+                    if ch == self.character {
+                        self.my_status = status;
+                        self.my_statusmsg = statusmsg;
+                    }
+                }
+            }
+            "LIS" => {
+                if let Some(arr) = data.get("characters").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(row) = item.as_array() {
+                            let name = row.first().and_then(|v| v.as_str()).unwrap_or_default();
+                            let gender = row.get(1).and_then(|v| v.as_str()).unwrap_or("None");
+                            let status = row.get(2).and_then(|v| v.as_str()).unwrap_or("online");
+                            let statusmsg = row.get(3).and_then(|v| v.as_str()).unwrap_or("");
+                            if !name.is_empty() {
+                                self.online_users.insert(
+                                    name.to_string(),
+                                    OnlineUser {
+                                        gender: gender.to_string(),
+                                        status: status.to_string(),
+                                        statusmsg: statusmsg.to_string(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            "IGN" => {
+                let action = data.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                if action == "init" {
+                    if let Some(chars) = data.get("characters").and_then(|v| v.as_array()) {
+                        self.ignored = chars
+                            .iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect();
+                    }
+                } else if action == "add" {
+                    if let Some(c) = data.get("character").and_then(|v| v.as_str()) {
+                        self.ignored.insert(c.to_string());
+                    }
+                } else if action == "delete" {
+                    if let Some(c) = data.get("character").and_then(|v| v.as_str()) {
+                        self.ignored.remove(c);
+                    }
+                }
+            }
+            "CHA" => {
+                self.public_channels = Self::parse_channel_list(&data);
+            }
+            "ORS" => {
+                self.private_channels = Self::parse_channel_list(&data);
+            }
+            "JCH" => {
+                let id = data.get("channel").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if !id.is_empty() {
+                    let title = data.get("title").and_then(|v| v.as_str()).unwrap_or(&id).to_string();
+                    if !self.joined_channels.contains_key(&id) {
+                        let history: Vec<ChatMessage> = if self.settings.log_messages && !self.character.is_empty() {
+                            storage::read_logs(&self.character, &id, self.settings.log_history_limit.max(20))
+                                .into_iter()
+                                .map(|e| ChatMessage {
+                                    timestamp: e.timestamp,
+                                    sender: e.sender,
+                                    message: e.message,
+                                    msg_type: e.msg_type,
+                                    mention: false,
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        self.joined_channels.insert(
+                            id.clone(),
+                            ChannelState {
+                                id: id.clone(),
+                                title,
+                                topic: String::new(),
+                                topic_collapsed: false,
+                                sending_ads: false,
+                                users: HashSet::new(),
+                                messages: history,
+                                unread: 0,
+                                view_mode: ViewMode::Both,
+                            },
+                        );
+                        self.active_tab = ActiveTab::Channel(id.clone());
+                    }
+                    if let Some(who) = data
+                        .get("character")
+                        .and_then(|c| c.get("identity"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if let Some(ch) = self.joined_channels.get_mut(&id) {
+                            ch.users.insert(who.to_string());
+                        }
+                    }
+                }
+            }
+            "LCH" => {
+                let id = data.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+                let who = data.get("character").and_then(|v| v.as_str()).unwrap_or("");
+                if who == self.character {
+                    self.joined_channels.remove(id);
+                    if self.active_tab == ActiveTab::Channel(id.to_string()) {
+                        self.active_tab = ActiveTab::Console;
+                    }
+                } else if let Some(ch) = self.joined_channels.get_mut(id) {
+                    ch.users.remove(who);
+                }
+            }
+            "ICH" => {
+                let id = data.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(ch) = self.joined_channels.get_mut(id) {
+                    if let Some(users) = data.get("users").and_then(|v| v.as_array()) {
+                        ch.users = users
+                            .iter()
+                            .filter_map(|u| u.get("identity").and_then(|v| v.as_str()).map(String::from))
+                            .collect();
+                    }
+                }
+            }
+            "CDS" => {
+                let id = data.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(ch) = self.joined_channels.get_mut(id) {
+                    ch.topic = data.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                }
+            }
+            "MSG" => {
+                let sender = data.get("character").and_then(|v| v.as_str()).unwrap_or("");
+                if self.ignored.contains(sender) {
+                    return;
+                }
+                let ch_id = data.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+                let text = data.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                let mention = self.check_mention(text);
+                self.push_channel_msg(
+                    ch_id,
+                    ChatMessage {
+                        timestamp: Self::now_time(),
+                        sender: sender.to_string(),
+                        message: text.to_string(),
+                        msg_type: "chat".to_string(),
+                        mention,
+                    },
+                );
+            }
+            "LRP" => {
+                let sender = data.get("character").and_then(|v| v.as_str()).unwrap_or("");
+                if self.ignored.contains(sender) {
+                    return;
+                }
+                let ch_id = data.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+                let text = data.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                self.push_channel_msg(
+                    ch_id,
+                    ChatMessage {
+                        timestamp: Self::now_time(),
+                        sender: sender.to_string(),
+                        message: text.to_string(),
+                        msg_type: "ad".to_string(),
+                        mention: false,
+                    },
+                );
+            }
+            "PRI" => {
+                let sender = data.get("character").and_then(|v| v.as_str()).unwrap_or("");
+                if self.ignored.contains(sender) {
+                    return;
+                }
+                let text = data.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                self.push_pm_msg(
+                    sender,
+                    ChatMessage {
+                        timestamp: Self::now_time(),
+                        sender: sender.to_string(),
+                        message: text.to_string(),
+                        msg_type: "chat".to_string(),
+                        mention: false,
+                    },
+                );
+            }
+            "TPN" => {
+                let sender = data.get("character").and_then(|v| v.as_str()).unwrap_or("");
+                let st = data.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(pm) = self.pm_conversations.get_mut(sender) {
+                    pm.typing = match st {
+                        "typing" => "typing...".to_string(),
+                        "paused" => "paused".to_string(),
+                        _ => String::new(),
+                    };
+                }
+            }
+            "ERR" => {
+                let num = data.get("number").and_then(|v| v.as_i64()).unwrap_or(0);
+                let msg = data.get("message").and_then(|v| v.as_str()).unwrap_or("Error");
+                self.add_console(format!("Error ({num}): {msg}"));
+            }
+            "SYS" => {
+                let msg = data.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(ch_id) = data.get("channel").and_then(|v| v.as_str()) {
+                    self.push_channel_msg(
+                        ch_id,
+                        ChatMessage {
+                            timestamp: Self::now_time(),
+                            sender: "System".to_string(),
+                            message: msg.to_string(),
+                            msg_type: "system".to_string(),
+                            mention: false,
+                        },
+                    );
+                } else {
+                    self.add_console(msg);
+                }
+            }
+            "RTB" => {
+                let rtb_type = data.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if rtb_type == "trackadd" {
+                    if let Some(name) = data.get("name").and_then(|v| v.as_str()) {
+                        self.bookmarks.insert(name.to_lowercase());
+                    }
+                } else if rtb_type == "trackrem" {
+                    if let Some(name) = data.get("name").and_then(|v| v.as_str()) {
+                        self.bookmarks.remove(&name.to_lowercase());
+                    }
+                }
+            }
+            "DISCONNECTED" => {
+                self.add_console("Disconnected from F-Chat server.");
+            }
+            _ => {}
+        }
+    }
+
+    fn parse_channel_list(data: &Value) -> Vec<ChannelSummary> {
+        data.get("channels")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let name = item.get("name").and_then(|v| v.as_str())?.to_string();
+                        let title = item
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&name)
+                            .to_string();
+                        let characters = item.get("characters").and_then(|v| v.as_u64()).unwrap_or(0);
+                        Some(ChannelSummary {
+                            name,
+                            title,
+                            characters,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn send_chat_input(&mut self) {
+        let text = self.chat_input.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.chat_input.clear();
+
+        if let Some(stripped) = text.strip_prefix('/') {
+            let mut parts = stripped.splitn(2, char::is_whitespace);
+            let cmd = parts.next().unwrap_or("").to_lowercase();
+            let rest = parts.next().unwrap_or("").trim();
+
+            match cmd.as_str() {
+                "join" if !rest.is_empty() => {
+                    self.send_cmd("JCH", Some(json!({ "channel": rest })));
+                    return;
+                }
+                "priv" if !rest.is_empty() => {
+                    self.pm_conversations
+                        .entry(rest.to_string())
+                        .or_insert_with(|| PmState {
+                            name: rest.to_string(),
+                            messages: Vec::new(),
+                            unread: 0,
+                            typing: String::new(),
+                        });
+                    self.active_tab = ActiveTab::Pm(rest.to_string());
+                    return;
+                }
+                "status" if !rest.is_empty() => {
+                    let mut sp = rest.splitn(2, char::is_whitespace);
+                    let st = sp.next().unwrap_or("online").to_lowercase();
+                    let sm = sp.next().unwrap_or("").trim().to_string();
+                    self.my_status = st.clone();
+                    self.my_statusmsg = sm.clone();
+                    self.send_cmd("STA", Some(json!({ "status": st, "statusmsg": sm })));
+                    return;
+                }
+                "ad" if !rest.is_empty() => {
+                    if let ActiveTab::Channel(ch_id) = self.active_tab.clone() {
+                        self.send_cmd("LRP", Some(json!({ "channel": ch_id, "message": rest })));
+                        self.push_channel_msg(
+                            &ch_id,
+                            ChatMessage {
+                                timestamp: Self::now_time(),
+                                sender: self.character.clone(),
+                                message: rest.to_string(),
+                                msg_type: "ad".to_string(),
+                                mention: false,
+                            },
+                        );
+                    }
+                    return;
+                }
+                "roll" => {
+                    if let ActiveTab::Channel(ch_id) = &self.active_tab {
+                        let dice = if rest.is_empty() { "1d20" } else { rest };
+                        self.send_cmd("RLL", Some(json!({ "channel": ch_id, "dice": dice })));
+                    }
+                    return;
+                }
+                "ignore" if !rest.is_empty() => {
+                    self.send_cmd("IGN", Some(json!({ "action": "add", "character": rest })));
+                    return;
+                }
+                "unignore" if !rest.is_empty() => {
+                    self.send_cmd("IGN", Some(json!({ "action": "delete", "character": rest })));
+                    return;
+                }
+                "clear" => {
+                    match &self.active_tab {
+                        ActiveTab::Console => self.console_messages.clear(),
+                        ActiveTab::Channel(id) => {
+                            if let Some(ch) = self.joined_channels.get_mut(id) {
+                                ch.messages.clear();
+                            }
+                        }
+                        ActiveTab::Pm(peer) => {
+                            if let Some(pm) = self.pm_conversations.get_mut(peer) {
+                                pm.messages.clear();
+                            }
+                        }
+                    }
+                    return;
+                }
+                "help" => {
+                    self.add_console("Commands: /join <channel>, /priv <char>, /ad <msg>, /me <action>, /status <online|looking|busy|away|dnd> [msg], /roll [dice], /ignore <char>, /unignore <char>, /clear");
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match self.active_tab.clone() {
+            ActiveTab::Channel(ch_id) => {
+                let is_ad = self
+                    .joined_channels
+                    .get(&ch_id)
+                    .is_some_and(|c| c.sending_ads);
+                if is_ad {
+                    self.send_cmd("LRP", Some(json!({ "channel": ch_id, "message": text })));
+                    self.push_channel_msg(
+                        &ch_id,
+                        ChatMessage {
+                            timestamp: Self::now_time(),
+                            sender: self.character.clone(),
+                            message: text,
+                            msg_type: "ad".to_string(),
+                            mention: false,
+                        },
+                    );
+                } else {
+                    self.send_cmd("MSG", Some(json!({ "channel": ch_id, "message": text })));
+                    self.push_channel_msg(
+                        &ch_id,
+                        ChatMessage {
+                            timestamp: Self::now_time(),
+                            sender: self.character.clone(),
+                            message: text,
+                            msg_type: "chat".to_string(),
+                            mention: false,
+                        },
+                    );
+                }
+            }
+            ActiveTab::Pm(peer) => {
+                self.send_cmd("PRI", Some(json!({ "recipient": peer, "message": text })));
+                self.push_pm_msg(
+                    &peer,
+                    ChatMessage {
+                        timestamp: Self::now_time(),
+                        sender: self.character.clone(),
+                        message: text,
+                        msg_type: "chat".to_string(),
+                        mention: false,
+                    },
+                );
+            }
+            ActiveTab::Console => {}
+        }
+    }
+
+    fn render_login(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |_ui| {});
+        egui::Area::new(egui::Id::new("login_card"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::group(ui.style())
+                    .inner_margin(24.0)
+                    .rounding(10.0)
+                    .show(ui, |ui| {
+                        ui.set_width(360.0);
+                        ui.heading("Skub-Chat (Pure Rust)");
+                        ui.label(RichText::new("Zero-WebView Native Edition").weak());
+                        ui.add_space(12.0);
+
+                        if let Some(err) = &self.error {
+                            ui.colored_label(Color32::from_rgb(255, 110, 110), err);
+                            ui.add_space(8.0);
+                        }
+
+                        if !self.saved_accounts.is_empty() {
+                            let current_label = self
+                                .selected_saved_idx
+                                .and_then(|idx| self.saved_accounts.get(idx))
+                                .map(|a| a.account.as_str())
+                                .unwrap_or("-- Select saved account --");
+                            egui::ComboBox::from_label("Saved Accounts")
+                                .selected_text(current_label)
+                                .show_ui(ui, |ui| {
+                                    for (idx, acc) in self.saved_accounts.iter().enumerate() {
+                                        if ui
+                                            .selectable_label(
+                                                self.selected_saved_idx == Some(idx),
+                                                &acc.account,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.selected_saved_idx = Some(idx);
+                                            self.account_input = acc.account.clone();
+                                            self.password_input = acc.password.clone();
+                                        }
+                                    }
+                                });
+                            ui.add_space(8.0);
+                        }
+
+                        ui.label("Account");
+                        ui.add(egui::TextEdit::singleline(&mut self.account_input).desired_width(f32::INFINITY));
+                        ui.add_space(6.0);
+                        ui.label("Password");
+                        let pwd_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.password_input)
+                                .password(true)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(12.0);
+
+                        let submit_enter =
+                            pwd_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let clicked = ui
+                            .add_enabled(
+                                !self.loading && !self.account_input.is_empty(),
+                                egui::Button::new(if self.loading { "Logging in..." } else { "Log In" }),
+                            )
+                            .clicked();
+                        if (clicked || submit_enter) && !self.loading {
+                            self.start_login(self.account_input.clone(), self.password_input.clone());
+                        }
+                    });
+            });
+    }
+
+    fn render_characters(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |_ui| {});
+        egui::Area::new(egui::Id::new("char_select_card"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::group(ui.style())
+                    .inner_margin(24.0)
+                    .rounding(10.0)
+                    .show(ui, |ui| {
+                        ui.set_width(560.0);
+                        ui.heading("Select Character");
+                        ui.label(RichText::new(format!("Logged in as {}", self.account)).weak());
+                        ui.add_space(8.0);
+
+                        if let Some(err) = &self.error {
+                            ui.colored_label(Color32::from_rgb(255, 110, 110), err);
+                            ui.add_space(6.0);
+                        }
+
+                        let mut connect_now: Option<String> = None;
+                        ScrollArea::vertical().id_salt("char_select_scroll").max_height(360.0).show(ui, |ui| {
+                            egui::Grid::new("char_select_grid")
+                                .num_columns(2)
+                                .spacing([16.0, 10.0])
+                                .show(ui, |ui| {
+                                    for (idx, ch) in self.characters.iter().enumerate() {
+                                        let selected = self.selected_character == *ch;
+                                        ui.horizontal(|ui| {
+                                            let img_resp = ui.add(
+                                                egui::Image::new(Self::avatar_url(ch))
+                                                    .fit_to_exact_size(Vec2::splat(56.0))
+                                                    .rounding(8.0)
+                                                    .sense(egui::Sense::click()),
+                                            );
+                                            let lbl_resp = ui.selectable_label(
+                                                selected,
+                                                RichText::new(ch).family(bold_family()).strong(),
+                                            );
+                                            if img_resp.clicked() || lbl_resp.clicked() {
+                                                self.selected_character = ch.clone();
+                                            }
+                                            if img_resp.double_clicked() || lbl_resp.double_clicked() {
+                                                self.selected_character = ch.clone();
+                                                connect_now = Some(ch.clone());
+                                            }
+                                        });
+                                        if idx % 2 == 1 {
+                                            ui.end_row();
+                                        }
+                                    }
+                                });
+                        });
+                        if let Some(chosen) = connect_now {
+                            if !self.loading {
+                                self.start_connect(ctx, chosen);
+                            }
+                        }
+
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Back").clicked() {
+                                self.view = View::Login;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(
+                                        !self.selected_character.is_empty() && !self.loading,
+                                        egui::Button::new(if self.loading {
+                                            "Connecting..."
+                                        } else {
+                                            "Go Chat"
+                                        }),
+                                    )
+                                    .clicked()
+                                {
+                                    let chosen = self.selected_character.clone();
+                                    self.start_connect(ctx, chosen);
+                                }
+                            });
+                        });
+                    });
+            });
+    }
+
+    fn render_chat(&mut self, ctx: &egui::Context) {
+        let mut pending_open_profile: Option<String> = None;
+        let mut pending_join_channel: Option<String> = None;
+        let mut pending_user_menu: Option<UserMenuAction> = None;
+
+        // Left Sidebar
+        egui::SidePanel::left("hz_sidebar")
+            .exact_width(230.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Image::new(Self::avatar_url(&self.character))
+                            .fit_to_exact_size(Vec2::splat(32.0))
+                            .rounding(5.0),
+                    );
+                    ui.vertical(|ui| {
+                        let self_resp = ui
+                            .link(
+                                RichText::new(&self.character)
+                                    .family(bold_family())
+                                    .strong(),
+                            )
+                            .on_hover_text("Click to change status (Right-click for menu)");
+                        attach_user_context_menu(
+                            &self_resp,
+                            &self.character,
+                            &self.character,
+                            self.user_menu_flags(&self.character),
+                            &mut pending_user_menu,
+                        );
+                        if self_resp.clicked() {
+                            self.modal = Some(ModalState::Status {
+                                status: self.my_status.clone(),
+                                statusmsg: self.my_statusmsg.clone(),
+                            });
+                        }
+                        let st_text = if self.my_statusmsg.is_empty() {
+                            self.my_status.clone()
+                        } else {
+                            format!("{} — {}", self.my_status, self.my_statusmsg)
+                        };
+                        ui.label(RichText::new(st_text).small().weak());
+                    });
+                });
+                ui.separator();
+
+                ScrollArea::vertical().id_salt("sidebar_scroll").max_height(ui.available_height() - 40.0).show(ui, |ui| {
+                    if ui
+                        .selectable_label(self.active_tab == ActiveTab::Console, "Console")
+                        .clicked()
+                    {
+                        self.active_tab = ActiveTab::Console;
+                    }
+
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("PMs").small().strong());
+                    let pms: Vec<(String, usize)> = self
+                        .pm_conversations
+                        .values()
+                        .map(|p| (p.name.clone(), p.unread))
+                        .collect();
+                    let mut toggle_pin_pm: Option<String> = None;
+                    let mut close_pm: Option<String> = None;
+                    for (peer, unread) in pms {
+                        let is_active = self.active_tab == ActiveTab::Pm(peer.clone());
+                        let is_pinned = self
+                            .settings
+                            .pinned_pms
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(&peer));
+                        let row_fill = if is_active {
+                            Color32::from_rgb(20, 82, 185)
+                        } else {
+                            Color32::from_rgb(32, 34, 40)
+                        };
+                        egui::Frame::none()
+                            .fill(row_fill)
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 55, 64)))
+                            .rounding(3.0)
+                            .inner_margin(egui::Margin::symmetric(4.0, 4.0))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let av_resp = ui.add(
+                                        egui::Image::new(Self::avatar_url(&peer))
+                                            .fit_to_exact_size(Vec2::splat(36.0))
+                                            .rounding(3.0)
+                                            .sense(egui::Sense::click()),
+                                    );
+                                    attach_user_context_menu(
+                                        &av_resp,
+                                        &peer,
+                                        &self.character,
+                                        self.user_menu_flags(&peer),
+                                        &mut pending_user_menu,
+                                    );
+                                    if av_resp.clicked() {
+                                        if let Some(pm) = self.pm_conversations.get_mut(&peer) {
+                                            pm.unread = 0;
+                                        }
+                                        self.active_tab = ActiveTab::Pm(peer.clone());
+                                    }
+
+                                    ui.vertical(|ui| {
+                                        let label = if unread > 0 {
+                                            format!("{peer} ({unread})")
+                                        } else {
+                                            peer.clone()
+                                        };
+                                        let resp = ui.selectable_label(
+                                            false,
+                                            RichText::new(label).family(bold_family()).strong(),
+                                        );
+                                        attach_user_context_menu(
+                                            &resp,
+                                            &peer,
+                                            &self.character,
+                                            self.user_menu_flags(&peer),
+                                            &mut pending_user_menu,
+                                        );
+                                        if resp.clicked() {
+                                            if let Some(pm) = self.pm_conversations.get_mut(&peer) {
+                                                pm.unread = 0;
+                                            }
+                                            self.active_tab = ActiveTab::Pm(peer.clone());
+                                        }
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ui.small_button("✖").on_hover_text("Close PM").clicked() {
+                                                close_pm = Some(peer.clone());
+                                            }
+                                            let pin_icon = if is_pinned { "🟢" } else { "🔴" };
+                                            if ui
+                                                .small_button(pin_icon)
+                                                .on_hover_text(if is_pinned { "Pinned (click to unpin)" } else { "Unpinned (click to pin)" })
+                                                .clicked()
+                                            {
+                                                toggle_pin_pm = Some(peer.clone());
+                                            }
+                                        });
+                                    });
+                                });
+                            });
+                        ui.add_space(2.0);
+                    }
+                    if let Some(pin_peer) = toggle_pin_pm {
+                        if self.settings.pinned_pms.iter().any(|x| x.eq_ignore_ascii_case(&pin_peer)) {
+                            self.settings.pinned_pms.retain(|x| !x.eq_ignore_ascii_case(&pin_peer));
+                        } else {
+                            self.settings.pinned_pms.push(pin_peer);
+                        }
+                        let _ = storage::save_settings(&self.settings);
+                    }
+                    if let Some(rm_peer) = close_pm {
+                        self.pm_conversations.remove(&rm_peer);
+                        if self.active_tab == ActiveTab::Pm(rm_peer) {
+                            self.active_tab = ActiveTab::Console;
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("☰ Channels").small().strong());
+                        if ui.small_button("+").clicked() {
+                            self.modal = Some(ModalState::Channels {
+                                tab_open: false,
+                                filter: String::new(),
+                            });
+                            self.send_cmd("CHA", None);
+                            self.send_cmd("ORS", None);
+                        }
+                    });
+
+                    let ch_ids: Vec<(String, String, usize)> = self
+                        .joined_channels
+                        .values()
+                        .map(|c| (c.id.clone(), c.title.clone(), c.unread))
+                        .collect();
+                    let mut toggle_pin_ch: Option<String> = None;
+                    let mut leave_ch: Option<String> = None;
+                    for (id, title, unread) in ch_ids {
+                        let is_active = self.active_tab == ActiveTab::Channel(id.clone());
+                        let pinned = self.settings.pinned_channels.contains(&id);
+                        let row_fill = if is_active {
+                            Color32::from_rgb(20, 82, 185)
+                        } else {
+                            Color32::from_rgb(32, 34, 40)
+                        };
+                        let label = if unread > 0 {
+                            format!("{title} ({unread})")
+                        } else {
+                            title.clone()
+                        };
+                        egui::Frame::none()
+                            .fill(row_fill)
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 55, 64)))
+                            .rounding(3.0)
+                            .inner_margin(egui::Margin::symmetric(6.0, 4.0))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("✖").on_hover_text("Leave channel").clicked() {
+                                            leave_ch = Some(id.clone());
+                                        }
+                                        let icon = if pinned { "🟢" } else { "🔴" };
+                                        if ui
+                                            .small_button(icon)
+                                            .on_hover_text(if pinned { "Pinned (click to unpin)" } else { "Unpinned (click to pin)" })
+                                            .clicked()
+                                        {
+                                            toggle_pin_ch = Some(id.clone());
+                                        }
+                                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Label::new(RichText::new(label))
+                                                        .truncate()
+                                                        .sense(egui::Sense::click()),
+                                                )
+                                                .clicked()
+                                            {
+                                                if let Some(ch) = self.joined_channels.get_mut(&id) {
+                                                    ch.unread = 0;
+                                                }
+                                                self.active_tab = ActiveTab::Channel(id.clone());
+                                            }
+                                        });
+                                    });
+                                });
+                            });
+                        ui.add_space(2.0);
+                    }
+                    if let Some(pin_id) = toggle_pin_ch {
+                        if self.settings.pinned_channels.contains(&pin_id) {
+                            self.settings.pinned_channels.retain(|x| x != &pin_id);
+                        } else {
+                            self.settings.pinned_channels.push(pin_id);
+                        }
+                        let _ = storage::save_settings(&self.settings);
+                    }
+                    if let Some(lch_id) = leave_ch {
+                        self.send_cmd("LCH", Some(json!({ "channel": lch_id })));
+                    }
+                });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Settings").clicked() {
+                        self.modal = Some(ModalState::Settings {
+                            font_size: self.settings.font_size,
+                            panel_opacity: self.settings.chat_panel_opacity,
+                            bubble_opacity: self.settings.chat_bubble_opacity,
+                            log_history_limit: self.settings.log_history_limit,
+                            bg_url: self.settings.chat_bg_url.clone(),
+                            bg_volume: self.settings.chat_bg_volume,
+                            show_avatars: self.settings.show_avatars,
+                            show_eicons: self.settings.show_eicons,
+                            log_messages: self.settings.log_messages,
+                            highlights: self.settings.highlight_words.join(", "),
+                        });
+                    }
+                    if ui.button("Logout").clicked() {
+                        self.video_bg.stop();
+                        let ws = self.ws.clone();
+                        self.rt.spawn(async move {
+                            ws.disconnect().await;
+                        });
+                        self.view = View::Characters;
+                        self.modal = None;
+                        self.active_tab = ActiveTab::Console;
+                        self.console_messages.clear();
+                        self.online_users.clear();
+                        self.joined_channels.clear();
+                        self.pm_conversations.clear();
+                    }
+                });
+            });
+
+        // Right Member List
+        let members: Vec<String> = match &self.active_tab {
+            ActiveTab::Channel(id) => self
+                .joined_channels
+                .get(id)
+                .map(|c| {
+                    let mut v: Vec<String> = c.users.iter().cloned().collect();
+                    v.sort_by_key(|a| a.to_lowercase());
+                    v
+                })
+                .unwrap_or_default(),
+            ActiveTab::Pm(peer) => vec![peer.clone(), self.character.clone()],
+            ActiveTab::Console => Vec::new(),
+        };
+
+        egui::SidePanel::right("hz_members")
+            .exact_width(210.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(format!("Members ({})", members.len())).strong());
+                ui.separator();
+                ScrollArea::vertical().id_salt("members_scroll").show(ui, |ui| {
+                    for name in &members {
+                        let u = self.online_users.get(name);
+                        let gender = u.map(|x| x.gender.as_str()).unwrap_or("None");
+                        let status = u.map(|x| x.status.as_str()).unwrap_or("online");
+                        ui.horizontal(|ui| {
+                            ui.colored_label(Self::status_color(status), "●");
+                            let resp = ui.link(
+                                RichText::new(name)
+                                    .family(bold_family())
+                                    .strong()
+                                    .color(Self::gender_color(gender)),
+                            );
+                            attach_user_context_menu(
+                                &resp,
+                                name,
+                                &self.character,
+                                self.user_menu_flags(name),
+                                &mut pending_user_menu,
+                            );
+                            if resp.clicked() {
+                                pending_open_profile = Some(name.clone());
+                            }
+                        });
+                    }
+                });
+            });
+
+        // Bottom Chat Input Bar (always pinned at the bottom between left & right sidebars)
+        egui::TopBottomPanel::bottom("chat_input_panel")
+            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(8.0, 6.0)))
+            .show(ctx, |ui| {
+                let is_channel = matches!(self.active_tab, ActiveTab::Channel(_));
+                let mut cur_sending_ads = match &self.active_tab {
+                    ActiveTab::Channel(id) => self.joined_channels.get(id).is_some_and(|c| c.sending_ads),
+                    _ => false,
+                };
+                let max_chars = if cur_sending_ads { 50000 } else { 4096 };
+                let char_count = self.chat_input.chars().count();
+
+                let chat_edit_id = egui::Id::new("chat_input_edit");
+                let mut insert_tags: Option<(&str, &str)> = None;
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    if ui.small_button("B").on_hover_text("Bold [b]").clicked() {
+                        insert_tags = Some(("[b]", "[/b]"));
+                    }
+                    if ui.small_button("I").on_hover_text("Italic [i]").clicked() {
+                        insert_tags = Some(("[i]", "[/i]"));
+                    }
+                    if ui.small_button("U").on_hover_text("Underline [u]").clicked() {
+                        insert_tags = Some(("[u]", "[/u]"));
+                    }
+                    if ui.small_button("S").on_hover_text("Strikethrough [s]").clicked() {
+                        insert_tags = Some(("[s]", "[/s]"));
+                    }
+                    if ui.small_button("🎨").on_hover_text("Color [color]").clicked() {
+                        insert_tags = Some(("[color=red]", "[/color]"));
+                    }
+                    if ui.small_button("x²").on_hover_text("Superscript [sup]").clicked() {
+                        insert_tags = Some(("[sup]", "[/sup]"));
+                    }
+                    if ui.small_button("x₂").on_hover_text("Subscript [sub]").clicked() {
+                        insert_tags = Some(("[sub]", "[/sub]"));
+                    }
+                    if ui.small_button("🔗").on_hover_text("URL [url]").clicked() {
+                        insert_tags = Some(("[url=]", "[/url]"));
+                    }
+                    if ui.small_button("👤").on_hover_text("User [user]").clicked() {
+                        insert_tags = Some(("[user]", "[/user]"));
+                    }
+                    if ui.small_button("🖼").on_hover_text("Icon [icon]").clicked() {
+                        insert_tags = Some(("[icon]", "[/icon]"));
+                    }
+                    if ui.small_button("😀").on_hover_text("Eicon [eicon]").clicked() {
+                        insert_tags = Some(("[eicon]", "[/eicon]"));
+                    }
+                    if ui.small_button("👁‍🗨").on_hover_text("Spoiler [spoiler]").clicked() {
+                        insert_tags = Some(("[spoiler]", "[/spoiler]"));
+                    }
+                    if ui.small_button("⊘").on_hover_text("Noparse [noparse]").clicked() {
+                        insert_tags = Some(("[noparse]", "[/noparse]"));
+                    }
+                    if ui.small_button("?").on_hover_text("Show /help in Console").clicked() {
+                        self.add_console("Commands: /join <channel>, /priv <char>, /ad <msg>, /me <action>, /status <online|looking|busy|away|dnd> [msg], /roll [dice], /ignore <char>, /unignore <char>, /clear");
+                    }
+                    if ui
+                        .selectable_label(self.preview_bbcode, "👁")
+                        .on_hover_text("Toggle BBCode Preview")
+                        .clicked()
+                    {
+                        self.preview_bbcode = !self.preview_bbcode;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if is_channel {
+                            if ui.selectable_label(cur_sending_ads, "Ads").clicked() {
+                                cur_sending_ads = true;
+                            }
+                            if ui.selectable_label(!cur_sending_ads, "Chat").clicked() {
+                                cur_sending_ads = false;
+                            }
+                        }
+                        let count_color = if char_count > max_chars {
+                            Color32::from_rgb(255, 100, 100)
+                        } else {
+                            ui.visuals().weak_text_color()
+                        };
+                        ui.label(RichText::new(format!("{char_count} / {max_chars}")).small().color(count_color));
+                    });
+                });
+
+                if let Some((open_tag, close_tag)) = insert_tags {
+                    let chars: Vec<char> = self.chat_input.chars().collect();
+                    let total_chars = chars.len();
+                    let mut start_idx = total_chars;
+                    let mut end_idx = total_chars;
+                    if let Some(te_state) = egui::TextEdit::load_state(ctx, chat_edit_id) {
+                        if let Some(range) = te_state.cursor.char_range() {
+                            let a = range.primary.index.min(total_chars);
+                            let b = range.secondary.index.min(total_chars);
+                            start_idx = a.min(b);
+                            end_idx = a.max(b);
+                        }
+                    }
+
+                    let before: String = chars[..start_idx].iter().collect();
+                    let selected: String = chars[start_idx..end_idx].iter().collect();
+                    let after: String = chars[end_idx..].iter().collect();
+                    self.chat_input = format!("{before}{open_tag}{selected}{close_tag}{after}");
+
+                    let new_cursor_pos = if start_idx == end_idx {
+                        start_idx + open_tag.chars().count()
+                    } else {
+                        end_idx + open_tag.chars().count() + close_tag.chars().count()
+                    };
+                    if let Some(mut te_state) = egui::TextEdit::load_state(ctx, chat_edit_id) {
+                        let c = egui::text::CCursor::new(new_cursor_pos);
+                        te_state.cursor.set_char_range(Some(egui::text::CCursorRange::one(c)));
+                        te_state.store(ctx, chat_edit_id);
+                    }
+                    ctx.memory_mut(|m| m.request_focus(chat_edit_id));
+                }
+
+                if let ActiveTab::Channel(id) = &self.active_tab {
+                    if let Some(ch) = self.joined_channels.get_mut(id) {
+                        ch.sending_ads = cur_sending_ads;
+                    }
+                }
+
+                if self.preview_bbcode && !self.chat_input.trim().is_empty() {
+                    egui::Frame::group(ui.style())
+                        .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                        .show(ui, |ui| {
+                            let _ = render_bbcode(
+                                ui,
+                                &self.chat_input,
+                                self.settings.show_eicons,
+                                &self.character,
+                                &|u| self.user_menu_flags(u),
+                            );
+                        });
+                }
+
+                ui.add_space(4.0);
+                // Auto-wrap pasted URL into [url=LINK][/url] with cursor placed before [/url]
+                let pasted_url: Option<String> = if ctx.memory(|m| m.has_focus(chat_edit_id)) {
+                    ctx.input(|i| {
+                        i.events.iter().find_map(|ev| {
+                            if let egui::Event::Paste(text) = ev {
+                                let t = text.trim();
+                                if (t.starts_with("http://") || t.starts_with("https://"))
+                                    && !t.contains(char::is_whitespace)
+                                {
+                                    return Some(t.to_string());
+                                }
+                            }
+                            None
+                        })
+                    })
+                } else {
+                    None
+                };
+
+                let mut pre_paste_range: Option<(usize, usize)> = None;
+                if pasted_url.is_some() {
+                    let total_chars = self.chat_input.chars().count();
+                    if let Some(te_state) = egui::TextEdit::load_state(ctx, chat_edit_id) {
+                        if let Some(range) = te_state.cursor.char_range() {
+                            let a = range.primary.index.min(total_chars);
+                            let b = range.secondary.index.min(total_chars);
+                            pre_paste_range = Some((a.min(b), a.max(b)));
+                        }
+                    }
+                }
+
+                ui.horizontal(|ui| {
+                    let enter_only = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                    let edit = ui.add_sized(
+                        [ui.available_width() - 68.0, 56.0],
+                        egui::TextEdit::multiline(&mut self.chat_input)
+                            .id(chat_edit_id)
+                            .hint_text(if cur_sending_ads {
+                                "Write a roleplay ad or /help..."
+                            } else {
+                                "Message or /help... (Shift+Enter for newline)"
+                            }),
+                    );
+
+                    if let Some(url_str) = pasted_url {
+                        let chars: Vec<char> = self.chat_input.chars().collect();
+                        let (start_idx, end_idx) = pre_paste_range.unwrap_or((chars.len(), chars.len()));
+                        // TextEdit already inserted `url_str` at `start_idx`; replace that raw URL with [url=LINK][/url]
+                        let url_len = url_str.chars().count();
+                        let after_start = (start_idx + url_len).min(chars.len());
+                        let before: String = chars[..start_idx].iter().collect();
+                        let after: String = chars[after_start..].iter().collect();
+                        let _ = end_idx;
+                        let open = format!("[url={url_str}]");
+                        let close = "[/url]";
+                        self.chat_input = format!("{before}{open}{close}{after}");
+                        let new_pos = start_idx + open.chars().count();
+                        if let Some(mut te_state) = egui::TextEdit::load_state(ctx, chat_edit_id) {
+                            let c = egui::text::CCursor::new(new_pos);
+                            te_state.cursor.set_char_range(Some(egui::text::CCursorRange::one(c)));
+                            te_state.store(ctx, chat_edit_id);
+                        }
+                    }
+
+                    let send_enter = edit.has_focus() && enter_only;
+                    if ui.add_sized([60.0, 56.0], egui::Button::new("Send")).clicked() || send_enter {
+                        if self.chat_input.ends_with('\n') {
+                            self.chat_input.pop();
+                        }
+                        self.send_chat_input();
+                        edit.request_focus();
+                    }
+                });
+            });
+
+        // Center Chat Panel
+        let (active_bg_url, active_bg_vol, active_panel_opacity, active_bubble_opacity) =
+            match &self.modal {
+                Some(ModalState::Settings {
+                    bg_url,
+                    bg_volume,
+                    panel_opacity,
+                    bubble_opacity,
+                    ..
+                }) => (
+                    bg_url.trim().to_string(),
+                    *bg_volume,
+                    *panel_opacity,
+                    *bubble_opacity,
+                ),
+                _ => (
+                    self.settings.chat_bg_url.trim().to_string(),
+                    self.settings.chat_bg_volume,
+                    self.settings.chat_panel_opacity,
+                    self.settings.chat_bubble_opacity,
+                ),
+            };
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if !active_bg_url.is_empty() {
+                let bg_alpha = 255u8.saturating_sub(((active_panel_opacity.min(100) * 255) / 100) as u8);
+                if VideoBgPlayer::is_video_url(&active_bg_url) {
+                    self.video_bg
+                        .update_and_paint(ctx, ui, &active_bg_url, active_bg_vol, bg_alpha);
+                } else {
+                    self.video_bg.stop();
+                    let rect = ui.max_rect();
+                    egui::Image::new(active_bg_url)
+                        .tint(Color32::from_white_alpha(bg_alpha))
+                        .paint_at(ui, rect);
+                }
+            } else {
+                self.video_bg.stop();
+            }
+
+            // Header
+            ui.horizontal(|ui| {
+                match &self.active_tab {
+                    ActiveTab::Console => {
+                        ui.heading("Console");
+                    }
+                    ActiveTab::Channel(id) => {
+                        let id_clone = id.clone();
+                        let ch_info = self
+                            .joined_channels
+                            .get(&id_clone)
+                            .map(|ch| (ch.title.clone(), ch.view_mode));
+                        if let Some((title, mut vm)) = ch_info {
+                            ui.heading(format!("# {title}"));
+                            let mut do_leave = false;
+                            let mut toggle_pin = false;
+                            let is_pinned = self.settings.pinned_channels.contains(&id_clone);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Leave").clicked() {
+                                    do_leave = true;
+                                }
+                                if ui.button(if is_pinned { "Unpin" } else { "Pin" }).clicked() {
+                                    toggle_pin = true;
+                                }
+                                if ui.selectable_label(vm == ViewMode::Ads, "Ads").clicked() {
+                                    vm = ViewMode::Ads;
+                                }
+                                if ui.selectable_label(vm == ViewMode::Chat, "Chat").clicked() {
+                                    vm = ViewMode::Chat;
+                                }
+                                if ui.selectable_label(vm == ViewMode::Both, "Both").clicked() {
+                                    vm = ViewMode::Both;
+                                }
+                            });
+                            if let Some(ch) = self.joined_channels.get_mut(&id_clone) {
+                                ch.view_mode = vm;
+                            }
+                            if do_leave {
+                                self.send_cmd("LCH", Some(json!({ "channel": id_clone })));
+                            }
+                            if toggle_pin {
+                                if is_pinned {
+                                    self.settings.pinned_channels.retain(|x| x != &id_clone);
+                                } else {
+                                    self.settings.pinned_channels.push(id_clone.clone());
+                                }
+                                let _ = storage::save_settings(&self.settings);
+                            }
+                        }
+                    }
+                    ActiveTab::Pm(peer) => {
+                        let typing = self
+                            .pm_conversations
+                            .get(peer)
+                            .map(|p| p.typing.as_str())
+                            .unwrap_or("");
+                        let title = if typing.is_empty() {
+                            format!("@ {peer}")
+                        } else {
+                            format!("@ {peer} ({typing})")
+                        };
+                        ui.heading(title);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Profile").clicked() {
+                                pending_open_profile = Some(peer.clone());
+                            }
+                        });
+                    }
+                }
+            });
+
+            if let ActiveTab::Channel(id) = &self.active_tab {
+                let id_clone = id.clone();
+                let topic_data = self
+                    .joined_channels
+                    .get(&id_clone)
+                    .filter(|ch| !ch.topic.is_empty())
+                    .map(|ch| (ch.topic.clone(), ch.topic_collapsed));
+                if let Some((topic, collapsed)) = topic_data {
+                    ui.separator();
+                    let mut toggle = false;
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button(if collapsed { "▶ Room Description" } else { "▼ Room Description" })
+                            .clicked()
+                        {
+                            toggle = true;
+                        }
+                    });
+                    if toggle {
+                        if let Some(ch) = self.joined_channels.get_mut(&id_clone) {
+                            ch.topic_collapsed = !ch.topic_collapsed;
+                        }
+                    } else if !collapsed {
+                        let my_char = self.character.clone();
+                        ScrollArea::vertical().id_salt("room_topic_scroll").max_height(80.0).show(ui, |ui| {
+                            if let Some(act) = render_bbcode(
+                                ui,
+                                &topic,
+                                self.settings.show_eicons,
+                                &my_char,
+                                &|u| self.user_menu_flags(u),
+                            ) {
+                                match act {
+                                    BbAction::OpenProfile(p) => pending_open_profile = Some(p),
+                                    BbAction::JoinChannel(c) => pending_join_channel = Some(c),
+                                    BbAction::UserMenu(m) => pending_user_menu = Some(m),
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            ui.separator();
+
+            let msgs: Vec<ChatMessage> = match &self.active_tab {
+                ActiveTab::Console => self.console_messages.clone(),
+                ActiveTab::Channel(id) => self
+                    .joined_channels
+                    .get(id)
+                    .map(|c| {
+                        c.messages
+                            .iter()
+                            .filter(|m| {
+                                if m.msg_type == "ad" && self.is_user_ads_hidden(&m.sender) {
+                                    return false;
+                                }
+                                match c.view_mode {
+                                    ViewMode::Both => true,
+                                    ViewMode::Chat => m.msg_type != "ad",
+                                    ViewMode::Ads => m.msg_type == "ad" || m.msg_type == "system",
+                                }
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                ActiveTab::Pm(peer) => self
+                    .pm_conversations
+                    .get(peer)
+                    .map(|p| p.messages.clone())
+                    .unwrap_or_default(),
+            };
+
+            let alpha = ((active_bubble_opacity.min(100) as f32 / 100.0) * 255.0) as u8;
+            let bubble_fill = Color32::from_rgba_unmultiplied(24, 26, 32, alpha);
+
+            ScrollArea::vertical()
+                .id_salt("messages_scroll")
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    for m in &msgs {
+                        let fill = if m.mention {
+                            Color32::from_rgba_unmultiplied(70, 58, 22, alpha.max(180))
+                        } else {
+                            bubble_fill
+                        };
+                        egui::Frame::none()
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)))
+                            .rounding(12.0)
+                            .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width() - 20.0);
+                                let gender = self
+                                    .online_users
+                                    .get(&m.sender)
+                                    .map(|u| u.gender.as_str())
+                                    .unwrap_or("None");
+                                let is_action = m.message.starts_with("/me ");
+                                ui.horizontal(|ui| {
+                                    let sender_flags = self.user_menu_flags(&m.sender);
+                                    if self.settings.show_avatars
+                                        && m.msg_type != "system"
+                                        && !m.sender.is_empty()
+                                    {
+                                        let av_resp = ui.add(
+                                            egui::Image::new(Self::avatar_url(&m.sender))
+                                                .fit_to_exact_size(Vec2::splat(28.0))
+                                                .rounding(4.0)
+                                                .sense(egui::Sense::click()),
+                                        );
+                                        attach_user_context_menu(
+                                            &av_resp,
+                                            &m.sender,
+                                            &self.character,
+                                            sender_flags,
+                                            &mut pending_user_menu,
+                                        );
+                                        if av_resp.clicked() {
+                                            pending_open_profile = Some(m.sender.clone());
+                                        }
+                                    }
+                                    ui.vertical(|ui| {
+                                        if is_action {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(RichText::new(format!("[{}]", m.timestamp)).small().weak());
+                                                let sender_resp = ui.link(
+                                                    RichText::new(format!("*{}", m.sender))
+                                                        .family(bold_family())
+                                                        .strong()
+                                                        .italics()
+                                                        .color(Self::gender_color(gender)),
+                                                );
+                                                attach_user_context_menu(
+                                                    &sender_resp,
+                                                    &m.sender,
+                                                    &self.character,
+                                                    sender_flags,
+                                                    &mut pending_user_menu,
+                                                );
+                                                if sender_resp.clicked() {
+                                                    pending_open_profile = Some(m.sender.clone());
+                                                }
+                                                let body = &m.message[4..];
+                                                if let Some(act) = render_bbcode_styled(
+                                                    ui,
+                                                    body,
+                                                    self.settings.show_eicons,
+                                                    true,
+                                                    &self.character,
+                                                    &|u| self.user_menu_flags(u),
+                                                ) {
+                                                    match act {
+                                                        BbAction::OpenProfile(p) => pending_open_profile = Some(p),
+                                                        BbAction::JoinChannel(c) => pending_join_channel = Some(c),
+                                                        BbAction::UserMenu(um) => pending_user_menu = Some(um),
+                                                    }
+                                                }
+                                            });
+                                        } else {
+                                            ui.horizontal(|ui| {
+                                                let sender_resp = ui.link(
+                                                    RichText::new(&m.sender)
+                                                        .family(bold_family())
+                                                        .strong()
+                                                        .color(Self::gender_color(gender)),
+                                                );
+                                                attach_user_context_menu(
+                                                    &sender_resp,
+                                                    &m.sender,
+                                                    &self.character,
+                                                    sender_flags,
+                                                    &mut pending_user_menu,
+                                                );
+                                                if sender_resp.clicked() {
+                                                    pending_open_profile = Some(m.sender.clone());
+                                                }
+                                                ui.label(RichText::new(&m.timestamp).small().weak());
+                                            });
+                                            if let Some(act) = render_bbcode(
+                                                ui,
+                                                &m.message,
+                                                self.settings.show_eicons,
+                                                &self.character,
+                                                &|u| self.user_menu_flags(u),
+                                            ) {
+                                                match act {
+                                                    BbAction::OpenProfile(p) => pending_open_profile = Some(p),
+                                                    BbAction::JoinChannel(c) => pending_join_channel = Some(c),
+                                                    BbAction::UserMenu(um) => pending_user_menu = Some(um),
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+        });
+
+        if let Some(p) = pending_open_profile {
+            self.open_profile(p);
+        }
+        if let Some(c) = pending_join_channel {
+            self.send_cmd("JCH", Some(json!({ "channel": c })));
+        }
+        if let Some(um) = pending_user_menu {
+            self.execute_user_menu_action(ctx, um);
+        }
+
+        self.render_modal(ctx);
+    }
+
+    fn render_modal(&mut self, ctx: &egui::Context) {
+        if self.modal.is_none() {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.modal = None;
+            return;
+        }
+
+        let mut close_modal = false;
+        let mut join_ch: Option<String> = None;
+        let mut open_pm: Option<String> = None;
+        let mut save_status: Option<(String, String)> = None;
+        let mut save_settings: Option<AppSettings> = None;
+        let mut trigger_save_memo: Option<(String, String, String)> = None;
+        let mut trigger_submit_report: Option<(String, String, String, String, String)> = None;
+        let mut modal_bb_action: Option<BbAction> = None;
+
+        let my_char_snap = self.character.clone();
+        let bookmarks_snap = self.bookmarks.clone();
+        let ignored_snap = self.ignored.clone();
+        let hidden_ads_snap = self.settings.hidden_ads_users.clone();
+        let show_eicons_snap = self.settings.show_eicons;
+
+        match &mut self.modal {
+            Some(ModalState::Channels { tab_open, filter }) => {
+                egui::Window::new("Channel Browser")
+                    .collapsible(false)
+                    .resizable(true)
+                    .default_size([520.0, 440.0])
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(!*tab_open, format!("Public ({})", self.public_channels.len()))
+                                .clicked()
+                            {
+                                *tab_open = false;
+                            }
+                            if ui
+                                .selectable_label(*tab_open, format!("Open Rooms ({})", self.private_channels.len()))
+                                .clicked()
+                            {
+                                *tab_open = true;
+                            }
+                            ui.add(egui::TextEdit::singleline(filter).hint_text("Filter..."));
+                            if ui.button("Close").clicked() {
+                                close_modal = true;
+                            }
+                        });
+                        ui.separator();
+
+                        let list = if *tab_open {
+                            &self.private_channels
+                        } else {
+                            &self.public_channels
+                        };
+                        let f = filter.to_lowercase();
+                        let mut filtered: Vec<&ChannelSummary> = list
+                            .iter()
+                            .filter(|c| {
+                                f.is_empty()
+                                    || c.title.to_lowercase().contains(&f)
+                                    || c.name.to_lowercase().contains(&f)
+                            })
+                            .collect();
+                        filtered.sort_by(|a, b| b.characters.cmp(&a.characters));
+
+                        ScrollArea::vertical().id_salt("channel_browser_scroll").show(ui, |ui| {
+                            for ch in filtered.into_iter().take(200) {
+                                ui.horizontal(|ui| {
+                                    if ui.button(&ch.title).clicked() {
+                                        join_ch = Some(ch.name.clone());
+                                        close_modal = true;
+                                    }
+                                    ui.label(RichText::new(format!("{} users", ch.characters)).weak());
+                                });
+                            }
+                        });
+                    });
+            }
+            Some(ModalState::Profile {
+                name,
+                loading,
+                error,
+                data,
+                tab_images,
+                image_index,
+            }) => {
+                let title = format!("Profile: {name}");
+                egui::Window::new(title)
+                    .collapsible(false)
+                    .resizable(true)
+                    .default_size([620.0, 520.0])
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(!*tab_images, "Info").clicked() {
+                                *tab_images = false;
+                            }
+                            let img_count = data
+                                .as_ref()
+                                .and_then(|d| d.get("images"))
+                                .and_then(|v| v.as_array())
+                                .map(|a| a.len())
+                                .unwrap_or(0);
+                            if ui
+                                .selectable_label(*tab_images, format!("Images ({img_count})"))
+                                .clicked()
+                            {
+                                *tab_images = true;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Close").clicked() {
+                                    close_modal = true;
+                                }
+                            });
+                        });
+                        ui.separator();
+
+                        if *loading {
+                            ui.label("Loading profile...");
+                        } else if let Some(err) = error {
+                            ui.colored_label(Color32::from_rgb(255, 110, 110), err);
+                        } else if let Some(prof) = data {
+                            if *tab_images {
+                                let imgs = prof
+                                    .get("images")
+                                    .and_then(|v| v.as_array())
+                                    .cloned()
+                                    .unwrap_or_default();
+                                if imgs.is_empty() {
+                                    ui.label("No images on this profile.");
+                                } else {
+                                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                                        *image_index = (*image_index + imgs.len() - 1) % imgs.len();
+                                    }
+                                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                                        *image_index = (*image_index + 1) % imgs.len();
+                                    }
+                                    let idx = (*image_index).min(imgs.len() - 1);
+                                    let cur = &imgs[idx];
+                                    let url = cur
+                                        .get("url")
+                                        .and_then(|v| v.as_str())
+                                        .map(String::from)
+                                        .unwrap_or_else(|| {
+                                            let iid = cur
+                                                .get("id")
+                                                .or_else(|| cur.get("image_id"))
+                                                .and_then(|v| v.as_u64())
+                                                .unwrap_or(0);
+                                            let ext = cur
+                                                .get("extension")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("png");
+                                            format!("https://static.f-list.net/images/charimage/{iid}.{ext}")
+                                        });
+                                    ui.horizontal(|ui| {
+                                        if ui.button("◀").clicked() {
+                                            *image_index = (idx + imgs.len() - 1) % imgs.len();
+                                        }
+                                        ui.label(format!("Image {} of {}", idx + 1, imgs.len()));
+                                        if ui.button("▶").clicked() {
+                                            *image_index = (idx + 1) % imgs.len();
+                                        }
+                                    });
+                                    ui.add(
+                                        egui::Image::new(url)
+                                            .fit_to_exact_size(Vec2::new(560.0, 380.0))
+                                            .rounding(8.0),
+                                    );
+                                }
+                            } else {
+                                ScrollArea::vertical().id_salt("profile_info_scroll").show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::Image::new(Self::avatar_url(name))
+                                                .fit_to_exact_size(Vec2::splat(64.0))
+                                                .rounding(8.0),
+                                        );
+                                        ui.vertical(|ui| {
+                                            ui.heading(name.as_str());
+                                            if let Some(ct) = prof.get("custom_title").and_then(|v| v.as_str()) {
+                                                if !ct.is_empty() {
+                                                    ui.label(RichText::new(ct).weak());
+                                                }
+                                            }
+                                            if ui.button("Send PM").clicked() {
+                                                open_pm = Some(name.clone());
+                                                close_modal = true;
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(8.0);
+                                    if let Some(tags) = prof.get("resolved_infotags").and_then(|v| v.as_array()) {
+                                        for t in tags {
+                                            let tn = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                            let tv = t.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                                            ui.label(format!("{tn}: {tv}"));
+                                        }
+                                        ui.add_space(8.0);
+                                    }
+                                    let desc = prof
+                                        .get("description")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("No description.");
+                                    if let Some(act) = render_bbcode(
+                                        ui,
+                                        desc,
+                                        show_eicons_snap,
+                                        &my_char_snap,
+                                        &|u| UserMenuFlags {
+                                            is_bookmarked: bookmarks_snap
+                                                .contains(&u.to_lowercase()),
+                                            is_ignored: ignored_snap
+                                                .iter()
+                                                .any(|x| x.eq_ignore_ascii_case(u)),
+                                            is_ads_hidden: hidden_ads_snap
+                                                .iter()
+                                                .any(|x| x.eq_ignore_ascii_case(u)),
+                                        },
+                                    ) {
+                                        modal_bb_action = Some(act);
+                                    }
+                                });
+                            }
+                        }
+                    });
+            }
+            Some(ModalState::Status { status, statusmsg }) => {
+                egui::Window::new("Set Status")
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        egui::ComboBox::from_label("Status")
+                            .selected_text(status.as_str())
+                            .show_ui(ui, |ui| {
+                                for st in ["online", "looking", "away", "busy", "dnd"] {
+                                    ui.selectable_value(status, st.to_string(), st);
+                                }
+                            });
+                        ui.label("Custom Status Message");
+                        ui.text_edit_singleline(statusmsg);
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Update Status").clicked() {
+                                save_status = Some((status.clone(), statusmsg.trim().to_string()));
+                                close_modal = true;
+                            }
+                            if ui.button("Close").clicked() {
+                                close_modal = true;
+                            }
+                        });
+                    });
+            }
+            Some(ModalState::Settings {
+                font_size,
+                panel_opacity,
+                bubble_opacity,
+                log_history_limit,
+                bg_url,
+                bg_volume,
+                show_avatars,
+                show_eicons,
+                log_messages,
+                highlights,
+            }) => {
+                let has_bg = !bg_url.trim().is_empty();
+                let is_vid = VideoBgPlayer::is_video_url(bg_url);
+                let vid_loading = self.video_bg.is_loading();
+                let vid_has_audio = self.video_bg.has_audio();
+                let vid_err = self.video_bg.last_error();
+
+                egui::Window::new("Settings")
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ui.add(egui::Slider::new(font_size, 10..=24).text("Font Size (px)"));
+                        ui.add(egui::Slider::new(log_history_limit, 50..=2000).text("Chatlog History (msgs)"));
+                        ui.label("Chat Background URL (image, .gif, .webp, .mp4, .webm)");
+                        ui.text_edit_singleline(bg_url);
+                        if has_bg {
+                            ui.add(egui::Slider::new(panel_opacity, 0..=100).text("Chat Opacity (%)"));
+                            ui.add(egui::Slider::new(bubble_opacity, 0..=100).text("Bubble Opacity (%)"));
+                        }
+                        if is_vid {
+                            if vid_loading {
+                                ui.label(RichText::new("Loading video...").small().weak());
+                            } else if let Some(err) = &vid_err {
+                                ui.colored_label(
+                                    Color32::from_rgb(255, 110, 110),
+                                    format!("Video error: {err}"),
+                                );
+                            } else if vid_has_audio {
+                                if ui
+                                    .add(egui::Slider::new(bg_volume, 0..=100).text("Video Volume (%)"))
+                                    .changed()
+                                {
+                                    self.video_bg.set_volume(*bg_volume);
+                                }
+                            }
+                        }
+                        ui.checkbox(show_avatars, "Show Avatars");
+                        ui.checkbox(show_eicons, "Show Eicons");
+                        ui.checkbox(log_messages, "Log Messages");
+                        ui.label("Highlight Words (comma-separated)");
+                        ui.text_edit_singleline(highlights);
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Save Settings").clicked() {
+                                let mut next = self.settings.clone();
+                                next.font_size = *font_size;
+                                next.chat_panel_opacity = *panel_opacity;
+                                next.chat_bubble_opacity = *bubble_opacity;
+                                next.log_history_limit = *log_history_limit;
+                                next.chat_bg_url = bg_url.trim().to_string();
+                                next.chat_bg_volume = *bg_volume;
+                                next.chat_bg_muted = *bg_volume == 0;
+                                next.show_avatars = *show_avatars;
+                                next.show_eicons = *show_eicons;
+                                next.log_messages = *log_messages;
+                                next.highlight_words = highlights
+                                    .split(',')
+                                    .map(|w| w.trim().to_string())
+                                    .filter(|w| !w.is_empty())
+                                    .collect();
+                                save_settings = Some(next);
+                                close_modal = true;
+                            }
+                            if ui.button("Close").clicked() {
+                                close_modal = true;
+                            }
+                        });
+                    });
+            }
+            Some(ModalState::Memo {
+                name,
+                target_id,
+                note,
+                loading,
+                saving,
+                error,
+            }) => {
+                egui::Window::new(format!("Memo: {name}"))
+                    .collapsible(false)
+                    .resizable(true)
+                    .default_size([420.0, 260.0])
+                    .show(ctx, |ui| {
+                        if let Some(err) = error {
+                            ui.colored_label(Color32::from_rgb(255, 110, 110), err.as_str());
+                            ui.add_space(4.0);
+                        }
+                        if *loading {
+                            ui.label("Loading memo from F-List...");
+                        } else {
+                            ui.add(
+                                egui::TextEdit::multiline(note)
+                                    .desired_rows(6)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("Write a private memo about this character..."),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let can_save = !*loading && !*saving && target_id.is_some();
+                            if ui
+                                .add_enabled(
+                                    can_save,
+                                    egui::Button::new(if *saving { "Saving..." } else { "Save Memo" }),
+                                )
+                                .clicked()
+                            {
+                                if let Some(tid) = target_id.clone() {
+                                    *saving = true;
+                                    *error = None;
+                                    trigger_save_memo = Some((name.clone(), tid, note.clone()));
+                                }
+                            }
+                            if ui.button("Close").clicked() {
+                                close_modal = true;
+                            }
+                        });
+                    });
+            }
+            Some(ModalState::Report {
+                target,
+                tab_label,
+                tab_name,
+                log_json,
+                reason,
+                submitting,
+                error,
+            }) => {
+                egui::Window::new(format!("Report User: {target}"))
+                    .collapsible(false)
+                    .resizable(true)
+                    .default_size([460.0, 300.0])
+                    .show(ctx, |ui| {
+                        ui.label(RichText::new(format!("Context: {tab_label}")).small().weak());
+                        ui.add_space(4.0);
+                        if let Some(err) = error {
+                            ui.colored_label(Color32::from_rgb(255, 110, 110), err.as_str());
+                            ui.add_space(4.0);
+                        }
+                        ui.label("Reason for report:");
+                        ui.add(
+                            egui::TextEdit::multiline(reason)
+                                .desired_rows(6)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Describe what happened for F-Chat moderators..."),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let can_submit = !*submitting && !reason.trim().is_empty();
+                            if ui
+                                .add_enabled(
+                                    can_submit,
+                                    egui::Button::new(if *submitting {
+                                        "Submitting..."
+                                    } else {
+                                        "Submit Report"
+                                    }),
+                                )
+                                .clicked()
+                            {
+                                *submitting = true;
+                                *error = None;
+                                trigger_submit_report = Some((
+                                    target.clone(),
+                                    tab_label.clone(),
+                                    tab_name.clone(),
+                                    log_json.clone(),
+                                    reason.trim().to_string(),
+                                ));
+                            }
+                            if ui.button("Close").clicked() {
+                                close_modal = true;
+                            }
+                        });
+                    });
+            }
+            None => {}
+        }
+
+        if close_modal {
+            self.modal = None;
+        }
+        if let Some(ch_id) = join_ch {
+            self.send_cmd("JCH", Some(json!({ "channel": ch_id })));
+        }
+        if let Some(peer) = open_pm {
+            self.ensure_pm_open(&peer, true);
+        }
+        if let Some((st, sm)) = save_status {
+            self.my_status = st.clone();
+            self.my_statusmsg = sm.clone();
+            self.send_cmd("STA", Some(json!({ "status": st, "statusmsg": sm })));
+        }
+        if let Some(next_settings) = save_settings {
+            self.settings = next_settings;
+            let _ = storage::save_settings(&self.settings);
+            self.apply_font_size(ctx);
+        }
+        if let Some((name, tid, note)) = trigger_save_memo {
+            let tx = self.bg_tx.clone();
+            let account = self.account.clone();
+            let ticket = self.ticket.clone();
+            let ctx_c = ctx.clone();
+            self.rt.spawn(async move {
+                let res = api::save_character_memo(&account, &ticket, &tid, &note).await;
+                let _ = tx.send(BgResult::MemoSaved(name, res));
+                ctx_c.request_repaint();
+            });
+        }
+        if let Some((target, tab_label, tab_name, log_json, reason)) = trigger_submit_report {
+            let tx = self.bg_tx.clone();
+            let account = self.account.clone();
+            let ticket = self.ticket.clone();
+            let my_char = self.character.clone();
+            let ctx_c = ctx.clone();
+            let report_msg = format!("Reporting user: [user]{target}[/user] | {reason}");
+            self.rt.spawn(async move {
+                let res = api::submit_report(
+                    &account, &ticket, &my_char, &target, &reason, &tab_label, &log_json,
+                )
+                .await;
+                let _ = tx.send(BgResult::ReportSubmitted {
+                    target,
+                    tab_name,
+                    report_msg,
+                    res,
+                });
+                ctx_c.request_repaint();
+            });
+        }
+        if let Some(act) = modal_bb_action {
+            match act {
+                BbAction::OpenProfile(p) => self.open_profile(p),
+                BbAction::JoinChannel(c) => self.send_cmd("JCH", Some(json!({ "channel": c }))),
+                BbAction::UserMenu(um) => self.execute_user_menu_action(ctx, um),
+            }
+        }
+    }
+}
+
+impl eframe::App for SkubChatApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_async();
+        if self.view != View::Chat {
+            self.video_bg.stop();
+        }
+        match self.view {
+            View::Login => self.render_login(ctx),
+            View::Characters => self.render_characters(ctx),
+            View::Chat => self.render_chat(ctx),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_profile_url_encodes_character_names() {
+        assert_eq!(
+            SkubChatApp::browser_profile_url("Skub"),
+            "https://www.f-list.net/c/Skub/"
+        );
+        assert_eq!(
+            SkubChatApp::browser_profile_url("Skub The Second"),
+            "https://www.f-list.net/c/Skub%20The%20Second/"
+        );
+    }
+}
