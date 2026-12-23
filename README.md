@@ -1,4 +1,5 @@
-# [Download Here](https://github.com/neenerweener/SkubChat/releases/download/v1.0/SkubChat-v1.0-windows-x64.zip)
+# [Download Portable EXE here.](https://github.com/neenerweener/SkubChat/releases/download/v1.0/SkubChat-v1.0-windows-x64.zip)
+If you wish to compile the chat yourself follow the steps below
 
 A fast, lightweight F-Chat desktop client built in Rust.
 
