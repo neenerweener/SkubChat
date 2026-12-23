@@ -4,12 +4,12 @@ If you wish to compile the chat yourself follow the steps below
 A fast, lightweight F-Chat desktop client built in Rust.
 
 Key Features
-• Core Chat: All core functions that F-chat 3.0 has.
-• Custom chat themes, you can easily create your own and share it with anyone using this client.
-• Turn emoticons off or make them bigger
-• Background support, all common image types, gif, webm and mp4 support. (Can be muted if it plays audio)
-• In app profile viewer
-• Friends are displayed separatly with a ♥ emoji, Bookmarks with a star emoji
+• Core Chat: All core functions that F-chat 3.0 has.  
+• Custom chat themes, you can easily create your own and share it with anyone using this client.  
+• Turn emoticons off or make them bigger  
+• Background support, all common image types, gif, webm and mp4 support. (Can be muted if it plays audio)  
+• In app profile viewer  
+• Friends are displayed separatly with a ♥ emoji, Bookmarks with a star emoji  
 
 System Requirements
 • Can probably run on a rock as long as it has 256mb of free ram.
