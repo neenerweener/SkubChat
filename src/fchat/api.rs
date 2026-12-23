@@ -165,6 +165,7 @@ pub async fn fetch_character_data(
         img_form.insert("ticket", ticket);
         img_form.insert("id", cid.as_str());
 
+        let mut got_galleries = false;
         if let Ok(img_resp) = client
             .post(format!("{FLIST_API_BASE}/character-images.php"))
             .form(&img_form)
@@ -172,9 +173,42 @@ pub async fn fetch_character_data(
             .await
         {
             if let Ok(img_json) = img_resp.json::<Value>().await {
-                if let Some(images) = img_json.get("images").cloned() {
-                    if let Some(obj) = data.as_object_mut() {
+                if let Some(obj) = data.as_object_mut() {
+                    if let Some(images) = img_json.get("images").cloned() {
                         obj.insert("images".to_string(), images);
+                    }
+                    if let Some(galleries) = img_json.get("galleries").cloned() {
+                        obj.insert("galleries".to_string(), galleries);
+                        got_galleries = true;
+                    }
+                }
+            }
+        }
+
+        if !got_galleries {
+            let mut prof_img_form = HashMap::new();
+            prof_img_form.insert("character_id", cid.as_str());
+            if let Ok(prof_resp) = client
+                .post("https://www.f-list.net/json/profile-images.json")
+                .form(&prof_img_form)
+                .send()
+                .await
+            {
+                if let Ok(prof_json) = prof_resp.json::<Value>().await {
+                    let has_err = prof_json
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false);
+                    if !has_err {
+                        if let Some(obj) = data.as_object_mut() {
+                            if let Some(images) = prof_json.get("images").cloned() {
+                                obj.insert("images".to_string(), images);
+                            }
+                            if let Some(galleries) = prof_json.get("galleries").cloned() {
+                                obj.insert("galleries".to_string(), galleries);
+                            }
+                        }
                     }
                 }
             }

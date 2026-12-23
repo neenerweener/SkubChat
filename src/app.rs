@@ -100,6 +100,7 @@ enum ModalState {
         error: Option<String>,
         data: Option<Value>,
         tab: ProfileTab,
+        selected_gallery: Option<String>,
         image_index: usize,
         preload_index: usize,
         save_status: Option<String>,
@@ -694,6 +695,7 @@ impl SkubChatApp {
             error: None,
             data: None,
             tab: ProfileTab::Overview,
+            selected_gallery: None,
             image_index: 0,
             preload_index: 0,
             save_status: None,
@@ -2644,6 +2646,7 @@ impl SkubChatApp {
                 error,
                 data,
                 tab,
+                selected_gallery,
                 image_index,
                 preload_index,
                 save_status,
@@ -2696,20 +2699,115 @@ impl SkubChatApp {
                         } else if let Some(prof) = data {
                             match *tab {
                                 ProfileTab::Images => {
-                                    let imgs = prof
+                                    let val_id_str = |v: &Value| -> Option<String> {
+                                        v.as_str()
+                                            .map(String::from)
+                                            .or_else(|| v.as_u64().map(|n| n.to_string()))
+                                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                                    };
+                                    let all_imgs = prof
                                         .get("images")
                                         .and_then(|v| v.as_array())
                                         .cloned()
                                         .unwrap_or_default();
+                                    let galleries = prof
+                                        .get("galleries")
+                                        .and_then(|v| v.as_array())
+                                        .cloned()
+                                        .unwrap_or_default();
+
+                                    let mut gallery_entries: Vec<(String, String, usize)> = Vec::new();
+                                    for g in &galleries {
+                                        if let Some(gid) = g.get("gallery_id").and_then(&val_id_str) {
+                                            let gname = g
+                                                .get("name")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("Gallery")
+                                                .to_string();
+                                            let gcount = g
+                                                .get("count")
+                                                .and_then(|v| {
+                                                    v.as_u64().or_else(|| {
+                                                        v.as_str().and_then(|s| s.parse::<u64>().ok())
+                                                    })
+                                                })
+                                                .map(|n| n as usize)
+                                                .unwrap_or_else(|| {
+                                                    all_imgs
+                                                        .iter()
+                                                        .filter(|im| {
+                                                            im.get("gallery_id")
+                                                                .and_then(&val_id_str)
+                                                                .as_deref()
+                                                                == Some(gid.as_str())
+                                                        })
+                                                        .count()
+                                                });
+                                            gallery_entries.push((gid, gname, gcount));
+                                        }
+                                    }
+
+                                    let active_gid: Option<String> = if !gallery_entries.is_empty() {
+                                        let valid = selected_gallery.as_ref().is_some_and(|sg| {
+                                            gallery_entries.iter().any(|(gid, _, _)| gid == sg)
+                                        });
+                                        if !valid {
+                                            *selected_gallery = Some(gallery_entries[0].0.clone());
+                                            *image_index = 0;
+                                            *preload_index = 0;
+                                            *save_status = None;
+                                        }
+                                        selected_gallery.clone()
+                                    } else {
+                                        None
+                                    };
+
+                                    if gallery_entries.len() > 1 {
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (gid, gname, gcount) in &gallery_entries {
+                                                let is_sel = active_gid.as_deref() == Some(gid.as_str());
+                                                if ui
+                                                    .selectable_label(is_sel, format!("{gname} ({gcount})"))
+                                                    .clicked()
+                                                    && !is_sel
+                                                {
+                                                    *selected_gallery = Some(gid.clone());
+                                                    *image_index = 0;
+                                                    *preload_index = 0;
+                                                    *save_status = None;
+                                                }
+                                            }
+                                        });
+                                        ui.separator();
+                                    }
+
+                                    let imgs: Vec<Value> = if let Some(ref gid) = active_gid {
+                                        all_imgs
+                                            .into_iter()
+                                            .filter(|im| {
+                                                im.get("gallery_id")
+                                                    .and_then(&val_id_str)
+                                                    .as_deref()
+                                                    == Some(gid.as_str())
+                                            })
+                                            .collect()
+                                    } else {
+                                        all_imgs
+                                    };
+
                                     if imgs.is_empty() {
-                                        ui.label("No images on this profile.");
+                                        if gallery_entries.len() > 1 {
+                                            ui.label("No images in this gallery tab.");
+                                        } else {
+                                            ui.label("No images on this profile.");
+                                        }
                                     } else {
                                         let img_url_for = |cur: &Value| -> (String, String) {
                                             let iid = cur
                                                 .get("id")
                                                 .or_else(|| cur.get("image_id"))
-                                                .and_then(|v| v.as_u64())
-                                                .unwrap_or(0);
+                                                .and_then(&val_id_str)
+                                                .unwrap_or_else(|| "0".to_string());
                                             let ext = cur
                                                 .get("extension")
                                                 .and_then(|v| v.as_str())
@@ -2758,6 +2856,11 @@ impl SkubChatApp {
                                         }
                                         let idx = (*image_index).min(imgs.len() - 1);
                                         let (url, fname) = img_url_for(&imgs[idx]);
+                                        let desc = imgs[idx]
+                                            .get("description")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .trim();
 
                                         ui.horizontal(|ui| {
                                             if ui.button("◀").clicked() {
@@ -2783,6 +2886,9 @@ impl SkubChatApp {
                                         });
                                         if let Some(st) = save_status {
                                             ui.label(RichText::new(st.as_str()).small().weak());
+                                        }
+                                        if !desc.is_empty() {
+                                            ui.label(RichText::new(desc).small().weak());
                                         }
                                         ui.add(
                                             egui::Image::new(url)
