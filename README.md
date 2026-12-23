@@ -1,5 +1,5 @@
 # [Download Portable EXE here.](https://github.com/neenerweener/SkubChat/releases/download/v1.0/SkubChat-v1.0-windows-x64.zip)
-If you wish to compile the chat yourself follow the steps below
+
 
 A fast, lightweight F-Chat desktop client built in Rust.
 
@@ -14,9 +14,9 @@ Key Features
 System Requirements
 • Can probably run on a rock as long as it has 256mb of free ram.
 
-If you want to compile it yourself you have to 
-• Rust (1.77+) — install from rustup.rs
-Quick Start
+If you wish to compile the chat yourself follow the steps below  
+Requirements  
+• Rust (1.77+) — install from rustup.rs  
 
 1. Download the code:
 ```bash
