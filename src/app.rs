@@ -1884,8 +1884,7 @@ impl SkubChatApp {
                         .rounding(10.0)
                         .show(ui, |ui| {
                             ui.set_width(360.0);
-                            ui.heading("Skub-Chat (Pure Rust)");
-                            ui.label(RichText::new("Zero-WebView Native Edition").weak());
+                            ui.heading("Skub-Chat");
                             ui.add_space(12.0);
 
                             if let Some(err) = &self.error {
