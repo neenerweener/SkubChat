@@ -151,6 +151,7 @@ enum BgResult {
     MemoSaved(String, Result<String, String>),
     BookmarkToggled(String, bool, Result<(), String>),
     ImageSaved(String, Result<String, String>),
+    Apod(Option<(String, String)>),
     ReportSubmitted {
         target: String,
         tab_name: String,
@@ -219,6 +220,8 @@ pub struct SkubChatApp {
     cached_fb_list: Vec<String>,
     cached_list_tab: ActiveTab,
     last_list_rebuild: f64,
+    apod_image_url: Option<String>,
+    apod_credit: String,
 }
 
 impl SkubChatApp {
@@ -309,6 +312,8 @@ impl SkubChatApp {
             cached_fb_list: Vec::new(),
             cached_list_tab: ActiveTab::Console,
             last_list_rebuild: -10.0,
+            apod_image_url: None,
+            apod_credit: "Image Credit: NASA Astronomy Picture of the Day".to_string(),
         };
 
         // Load Windows Unicode, Emoji, and true Bold fonts (drop duplicate built-in emoji fonts)
@@ -356,7 +361,74 @@ impl SkubChatApp {
         cc.egui_ctx.set_fonts(fonts);
         app.apply_theme(&cc.egui_ctx, &app.active_theme);
         app.apply_font_size_val(&cc.egui_ctx, app.settings.font_size);
+
+        let apod_tx = app.bg_tx.clone();
+        let apod_ctx = cc.egui_ctx.clone();
+        app.rt.spawn(async move {
+            let res = Self::fetch_nasa_apod().await;
+            let _ = apod_tx.send(BgResult::Apod(res));
+            apod_ctx.request_repaint();
+        });
+
         app
+    }
+
+    async fn fetch_nasa_apod() -> Option<(String, String)> {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .ok()?;
+
+        // 1. Official NASA APOD API
+        if let Ok(resp) = client
+            .get("https://api.nasa.gov/planetary/apod?api_key=DEMO_KEY")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    let is_img = v.get("media_type").and_then(|x| x.as_str()) == Some("image");
+                    if is_img {
+                        if let Some(url) = v
+                            .get("hdurl")
+                            .or_else(|| v.get("url"))
+                            .and_then(|x| x.as_str())
+                        {
+                            let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("");
+                            let credit = if title.is_empty() {
+                                "Image Credit: NASA APOD".to_string()
+                            } else {
+                                format!("Image Credit: NASA APOD — {title}")
+                            };
+                            return Some((url.to_string(), credit));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback: NASA Science APOD page
+        if let Ok(resp) = client.get("https://science.nasa.gov/apod/").send().await {
+            if resp.status().is_success() {
+                if let Ok(html) = resp.text().await {
+                    let prefix = "https://assets.science.nasa.gov/dynamicimage/assets/science/cds/apod/";
+                    if let Some(start) = html.find(prefix) {
+                        let rest = &html[start..];
+                        let end = rest
+                            .find(|c: char| c == '"' || c == '\'' || c == '?' || c.is_whitespace())
+                            .unwrap_or(rest.len());
+                        let url = rest[..end].to_string();
+                        if !url.is_empty() {
+                            return Some((
+                                url,
+                                "Image Credit: NASA Astronomy Picture of the Day".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn find_theme(&self, name: &str) -> ThemeDef {
@@ -1043,6 +1115,11 @@ impl SkubChatApp {
                     }
                     self.add_console(msg);
                 }
+                BgResult::Apod(Some((url, credit))) => {
+                    self.apod_image_url = Some(url);
+                    self.apod_credit = credit;
+                }
+                BgResult::Apod(None) => {}
                 BgResult::ReportSubmitted {
                     target,
                     tab_name,
@@ -1783,72 +1860,105 @@ impl SkubChatApp {
     }
 
     fn render_login(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |_ui| {});
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if let Some(url) = &self.apod_image_url {
+                let rect = ui.max_rect();
+                egui::Image::new(url.as_str())
+                    .tint(Color32::from_white_alpha(210))
+                    .paint_at(ui, rect);
+            }
+        });
         egui::Area::new(egui::Id::new("login_card"))
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-                egui::Frame::group(ui.style())
-                    .inner_margin(24.0)
-                    .rounding(10.0)
-                    .show(ui, |ui| {
-                        ui.set_width(360.0);
-                        ui.heading("Skub-Chat (Pure Rust)");
-                        ui.label(RichText::new("Zero-WebView Native Edition").weak());
-                        ui.add_space(12.0);
+                ui.vertical_centered(|ui| {
+                    ui.add(
+                        egui::Image::new(egui::include_image!("../assets/icon.png"))
+                            .fit_to_exact_size(Vec2::splat(112.0)),
+                    );
+                    ui.add_space(10.0);
+                    let pc = self.active_theme.panel_color;
+                    egui::Frame::group(ui.style())
+                        .fill(Color32::from_rgba_unmultiplied(pc[0], pc[1], pc[2], 232))
+                        .inner_margin(24.0)
+                        .rounding(10.0)
+                        .show(ui, |ui| {
+                            ui.set_width(360.0);
+                            ui.heading("Skub-Chat (Pure Rust)");
+                            ui.label(RichText::new("Zero-WebView Native Edition").weak());
+                            ui.add_space(12.0);
 
-                        if let Some(err) = &self.error {
-                            ui.colored_label(Color32::from_rgb(255, 110, 110), err);
-                            ui.add_space(8.0);
-                        }
+                            if let Some(err) = &self.error {
+                                ui.colored_label(Color32::from_rgb(255, 110, 110), err);
+                                ui.add_space(8.0);
+                            }
 
-                        if !self.saved_accounts.is_empty() {
-                            let current_label = self
-                                .selected_saved_idx
-                                .and_then(|idx| self.saved_accounts.get(idx))
-                                .map(|a| a.account.as_str())
-                                .unwrap_or("-- Select saved account --");
-                            egui::ComboBox::from_label("Saved Accounts")
-                                .selected_text(current_label)
-                                .show_ui(ui, |ui| {
-                                    for (idx, acc) in self.saved_accounts.iter().enumerate() {
-                                        if ui
-                                            .selectable_label(
-                                                self.selected_saved_idx == Some(idx),
-                                                &acc.account,
-                                            )
-                                            .clicked()
-                                        {
-                                            self.selected_saved_idx = Some(idx);
-                                            self.account_input = acc.account.clone();
-                                            self.password_input = acc.password.clone();
+                            if !self.saved_accounts.is_empty() {
+                                let current_label = self
+                                    .selected_saved_idx
+                                    .and_then(|idx| self.saved_accounts.get(idx))
+                                    .map(|a| a.account.as_str())
+                                    .unwrap_or("-- Select saved account --");
+                                egui::ComboBox::from_label("Saved Accounts")
+                                    .selected_text(current_label)
+                                    .show_ui(ui, |ui| {
+                                        for (idx, acc) in self.saved_accounts.iter().enumerate() {
+                                            if ui
+                                                .selectable_label(
+                                                    self.selected_saved_idx == Some(idx),
+                                                    &acc.account,
+                                                )
+                                                .clicked()
+                                            {
+                                                self.selected_saved_idx = Some(idx);
+                                                self.account_input = acc.account.clone();
+                                                self.password_input = acc.password.clone();
+                                            }
                                         }
-                                    }
-                                });
-                            ui.add_space(8.0);
-                        }
+                                    });
+                                ui.add_space(8.0);
+                            }
 
-                        ui.label("Account");
-                        ui.add(egui::TextEdit::singleline(&mut self.account_input).desired_width(f32::INFINITY));
-                        ui.add_space(6.0);
-                        ui.label("Password");
-                        let pwd_resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.password_input)
-                                .password(true)
-                                .desired_width(f32::INFINITY),
+                            ui.label("Account");
+                            ui.add(egui::TextEdit::singleline(&mut self.account_input).desired_width(f32::INFINITY));
+                            ui.add_space(6.0);
+                            ui.label("Password");
+                            let pwd_resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.password_input)
+                                    .password(true)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(12.0);
+
+                            let submit_enter =
+                                pwd_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let clicked = ui
+                                .add_enabled(
+                                    !self.loading && !self.account_input.is_empty(),
+                                    egui::Button::new(if self.loading { "Logging in..." } else { "Log In" }),
+                                )
+                                .clicked();
+                            if (clicked || submit_enter) && !self.loading {
+                                self.start_login(self.account_input.clone(), self.password_input.clone());
+                            }
+                        });
+                });
+            });
+
+        egui::Area::new(egui::Id::new("nasa_apod_credit"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -10.0))
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(Color32::from_black_alpha(165))
+                    .rounding(6.0)
+                    .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.hyperlink_to(
+                            RichText::new(&self.apod_credit)
+                                .small()
+                                .color(Color32::from_rgb(230, 236, 245)),
+                            "https://science.nasa.gov/apod/",
                         );
-                        ui.add_space(12.0);
-
-                        let submit_enter =
-                            pwd_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        let clicked = ui
-                            .add_enabled(
-                                !self.loading && !self.account_input.is_empty(),
-                                egui::Button::new(if self.loading { "Logging in..." } else { "Log In" }),
-                            )
-                            .clicked();
-                        if (clicked || submit_enter) && !self.loading {
-                            self.start_login(self.account_input.clone(), self.password_input.clone());
-                        }
                     });
             });
     }
