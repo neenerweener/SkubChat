@@ -1,10 +1,10 @@
 use crate::bbcode::{
-    attach_user_context_menu, bold_family, render_bbcode, render_bbcode_full, render_bbcode_styled,
-    BbAction, UserMenuAction, UserMenuFlags,
+    attach_user_context_menu, bold_family, outlined_gender_name, render_bbcode,
+    render_bbcode_full, render_bbcode_styled, BbAction, UserMenuAction, UserMenuFlags,
 };
 use crate::fchat::api::{self, LoginResult, MemoData};
 use crate::fchat::protocol::{FChatEvent, WsConnection};
-use crate::storage::{self, AppSettings, LogEntry, SavedAccount};
+use crate::storage::{self, AppSettings, LogEntry, SavedAccount, ThemeDef};
 use crate::video_bg::VideoBgPlayer;
 use chrono::Local;
 use egui::{Color32, RichText, ScrollArea, Stroke, Vec2};
@@ -110,6 +110,7 @@ enum ModalState {
         statusmsg: String,
     },
     Settings {
+        theme: String,
         font_size: u32,
         panel_opacity: u32,
         bubble_opacity: u32,
@@ -117,7 +118,9 @@ enum ModalState {
         bg_url: String,
         bg_volume: u32,
         show_avatars: bool,
+        avatar_size: u32,
         show_eicons: bool,
+        eicon_size: u32,
         log_messages: bool,
         highlights: String,
     },
@@ -174,11 +177,16 @@ pub struct SkubChatApp {
     ticket: String,
     characters: Vec<String>,
     selected_character: String,
+    last_logged_character: String,
     character: String,
     my_status: String,
     my_statusmsg: String,
 
     loading: bool,
+    connected: bool,
+    allow_auto_reconnect: bool,
+    reconnect_at: Option<std::time::Instant>,
+    reconnect_attempt: u32,
     error: Option<String>,
 
     online_users: HashMap<String, OnlineUser>,
@@ -198,8 +206,19 @@ pub struct SkubChatApp {
     chat_input: String,
     preview_bbcode: bool,
     settings: AppSettings,
+    themes: Vec<ThemeDef>,
+    active_theme: ThemeDef,
     video_bg: VideoBgPlayer,
     modal: Option<ModalState>,
+    pending_forget_urls: Vec<String>,
+    pending_forget_all: bool,
+    msg_heights: HashMap<u64, f32>,
+    known_chat_images: HashMap<String, f64>,
+    last_image_gc: f64,
+    cached_members: Vec<String>,
+    cached_fb_list: Vec<String>,
+    cached_list_tab: ActiveTab,
+    last_list_rebuild: f64,
 }
 
 impl SkubChatApp {
@@ -214,7 +233,26 @@ impl SkubChatApp {
         let (event_tx, event_rx) = mpsc::channel();
         let (bg_tx, bg_rx) = mpsc::channel();
         let settings = storage::load_settings();
+        let themes = storage::load_themes();
+        let active_theme = themes
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(&settings.theme))
+            .cloned()
+            .unwrap_or_else(|| themes[0].clone());
         let saved_accounts = storage::load_saved_accounts();
+        let initial_saved_idx = if saved_accounts.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        let initial_account = saved_accounts
+            .first()
+            .map(|a| a.account.clone())
+            .unwrap_or_default();
+        let initial_password = saved_accounts
+            .first()
+            .map(|a| a.password.clone())
+            .unwrap_or_default();
 
         let app = Self {
             rt,
@@ -224,18 +262,23 @@ impl SkubChatApp {
             bg_tx,
             bg_rx,
             view: View::Login,
-            account_input: String::new(),
-            password_input: String::new(),
+            account_input: initial_account,
+            password_input: initial_password,
             saved_accounts,
-            selected_saved_idx: None,
+            selected_saved_idx: initial_saved_idx,
             account: String::new(),
             ticket: String::new(),
             characters: Vec::new(),
             selected_character: String::new(),
+            last_logged_character: String::new(),
             character: String::new(),
             my_status: "online".to_string(),
             my_statusmsg: String::new(),
             loading: false,
+            connected: false,
+            allow_auto_reconnect: false,
+            reconnect_at: None,
+            reconnect_attempt: 0,
             error: None,
             online_users: HashMap::new(),
             account_friends: Vec::new(),
@@ -253,12 +296,29 @@ impl SkubChatApp {
             chat_input: String::new(),
             preview_bbcode: false,
             settings,
+            themes,
+            active_theme,
             video_bg: VideoBgPlayer::new(),
             modal: None,
+            pending_forget_urls: Vec::new(),
+            pending_forget_all: false,
+            msg_heights: HashMap::new(),
+            known_chat_images: HashMap::new(),
+            last_image_gc: 0.0,
+            cached_members: Vec::new(),
+            cached_fb_list: Vec::new(),
+            cached_list_tab: ActiveTab::Console,
+            last_list_rebuild: -10.0,
         };
 
-        // Load Windows Unicode, Emoji, and true Bold fonts
+        // Load Windows Unicode, Emoji, and true Bold fonts (drop duplicate built-in emoji fonts)
         let mut fonts = egui::FontDefinitions::default();
+        for dup in ["NotoEmoji-Regular", "emoji-icon-font"] {
+            fonts.font_data.remove(dup);
+            for fam in fonts.families.values_mut() {
+                fam.retain(|f| f != dup);
+            }
+        }
         let mut bold_chain = Vec::new();
         if let Ok(bold_bytes) = std::fs::read("C:\\Windows\\Fonts\\segoeuib.ttf") {
             fonts
@@ -294,20 +354,56 @@ impl SkubChatApp {
         }
         fonts.families.insert(bold_family(), bold_chain);
         cc.egui_ctx.set_fonts(fonts);
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(24, 26, 32);
-        visuals.window_fill = Color32::from_rgb(30, 33, 40);
-        visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
-        visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
-        visuals.widgets.active.rounding = egui::Rounding::same(6.0);
-        cc.egui_ctx.set_visuals(visuals);
-        app.apply_font_size(&cc.egui_ctx);
+        app.apply_theme(&cc.egui_ctx, &app.active_theme);
+        app.apply_font_size_val(&cc.egui_ctx, app.settings.font_size);
         app
     }
 
-    fn apply_font_size(&self, ctx: &egui::Context) {
+    fn find_theme(&self, name: &str) -> ThemeDef {
+        self.themes
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(name))
+            .cloned()
+            .unwrap_or_else(|| self.themes[0].clone())
+    }
+
+    fn apply_theme(&self, ctx: &egui::Context, theme: &ThemeDef) {
+        let mut visuals = if theme.is_dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
+        let to_c = |rgb: [u8; 3]| Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+        let bg = to_c(theme.bg_color);
+        let panel = to_c(theme.panel_color);
+        let input_bg = to_c(theme.input_bg_color);
+        let text = to_c(theme.text_color);
+        let accent = to_c(theme.accent_color);
+
+        visuals.panel_fill = panel;
+        visuals.window_fill = panel;
+        visuals.extreme_bg_color = input_bg;
+        visuals.faint_bg_color = bg;
+        visuals.override_text_color = Some(text);
+        visuals.hyperlink_color = accent;
+        visuals.selection.bg_fill = accent;
+        visuals.widgets.noninteractive.bg_fill = bg;
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, text);
+        visuals.widgets.inactive.bg_fill = input_bg;
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, text);
+        visuals.widgets.hovered.bg_fill = accent.gamma_multiply(0.35);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, text);
+        visuals.widgets.active.bg_fill = accent;
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, text);
+        visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
+        visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
+        visuals.widgets.active.rounding = egui::Rounding::same(6.0);
+        ctx.set_visuals(visuals);
+    }
+
+    fn apply_font_size_val(&self, ctx: &egui::Context, font_size: u32) {
         let mut style = (*ctx.style()).clone();
-        let base = self.settings.font_size.clamp(10, 24) as f32;
+        let base = font_size.clamp(10, 24) as f32;
         style.text_styles.insert(
             egui::TextStyle::Body,
             egui::FontId::proportional(base),
@@ -315,6 +411,18 @@ impl SkubChatApp {
         style.text_styles.insert(
             egui::TextStyle::Button,
             egui::FontId::proportional(base),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Monospace,
+            egui::FontId::monospace(base),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Small,
+            egui::FontId::proportional((base * 0.82).max(8.0)),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Heading,
+            egui::FontId::proportional(base * 1.45),
         );
         ctx.set_style(style);
     }
@@ -334,6 +442,23 @@ impl SkubChatApp {
             "Transgender" => Color32::from_rgb(255, 153, 51),
             _ => Color32::from_rgb(190, 190, 190),
         }
+    }
+
+    fn parse_timeout_args(rest: &str) -> Option<(String, u64)> {
+        if let Some((left, right)) = rest.rsplit_once(',') {
+            let target = left.trim();
+            let mins = right.trim().parse::<u64>().ok()?;
+            if !target.is_empty() && mins > 0 {
+                return Some((target.to_string(), mins));
+            }
+        } else if let Some((left, right)) = rest.rsplit_once(char::is_whitespace) {
+            let target = left.trim();
+            let mins = right.trim().parse::<u64>().ok()?;
+            if !target.is_empty() && mins > 0 {
+                return Some((target.to_string(), mins));
+            }
+        }
+        None
     }
 
     fn status_color(status: &str) -> Color32 {
@@ -670,8 +795,18 @@ impl SkubChatApp {
 
     fn start_connect(&mut self, ctx: &egui::Context, char_name: String) {
         self.loading = true;
+        self.connected = false;
+        self.allow_auto_reconnect = true;
+        self.reconnect_at = None;
         self.error = None;
         self.character = char_name.clone();
+        self.last_logged_character = char_name.clone();
+        let _ = storage::save_account(SavedAccount {
+            account: self.account.clone(),
+            password: self.password_input.clone(),
+            last_character: Some(char_name.clone()),
+        });
+        self.saved_accounts = storage::load_saved_accounts();
         let ws = self.ws.clone();
         let event_tx = self.event_tx.clone();
         let bg_tx = self.bg_tx.clone();
@@ -685,10 +820,56 @@ impl SkubChatApp {
         });
     }
 
+    fn collect_modal_profile_urls(&self) -> Vec<String> {
+        let mut urls = Vec::new();
+        if let Some(ModalState::Profile {
+            data: Some(prof), ..
+        }) = &self.modal
+        {
+            if let Some(imgs) = prof.get("images").and_then(|v| v.as_array()) {
+                for im in imgs {
+                    if let Some(u) = im.get("url").and_then(|v| v.as_str()) {
+                        urls.push(u.to_string());
+                    } else if let Some(iid) = im
+                        .get("id")
+                        .or_else(|| im.get("image_id"))
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(String::from)
+                                .or_else(|| v.as_u64().map(|n| n.to_string()))
+                        })
+                    {
+                        let ext = im.get("extension").and_then(|v| v.as_str()).unwrap_or("png");
+                        urls.push(format!("https://static.f-list.net/images/charimage/{iid}.{ext}"));
+                    }
+                }
+            }
+            if let Some(inlines) = prof.get("inlines").and_then(|v| v.as_object()) {
+                for (id, info) in inlines {
+                    let hash = info.get("hash").and_then(|v| v.as_str()).unwrap_or("");
+                    let ext = info.get("extension").and_then(|v| v.as_str()).unwrap_or("png");
+                    if !hash.is_empty() && hash.len() >= 4 {
+                        urls.push(format!(
+                            "https://static.f-list.net/images/charinline/{}/{}/{}.{}",
+                            &hash[0..2],
+                            &hash[2..4],
+                            hash,
+                            ext
+                        ));
+                    } else if !id.is_empty() {
+                        urls.push(format!("https://static.f-list.net/images/charinline/{id}.{ext}"));
+                    }
+                }
+            }
+        }
+        urls
+    }
+
     fn open_profile(&mut self, name: String) {
         if name.is_empty() || name == "System" || name == "Dice" {
             return;
         }
+        self.pending_forget_urls.extend(self.collect_modal_profile_urls());
         self.modal = Some(ModalState::Profile {
             name: name.clone(),
             loading: true,
@@ -724,7 +905,16 @@ impl SkubChatApp {
                         .into_iter()
                         .map(|b| b.to_lowercase())
                         .collect();
-                    self.selected_character = if !res.default_character.is_empty() {
+                    let prev_last_char = self
+                        .saved_accounts
+                        .iter()
+                        .find(|a| a.account.eq_ignore_ascii_case(&res.account))
+                        .and_then(|a| a.last_character.clone())
+                        .filter(|c| self.characters.contains(c));
+                    self.last_logged_character = prev_last_char.clone().unwrap_or_default();
+                    self.selected_character = if !self.last_logged_character.is_empty() {
+                        self.last_logged_character.clone()
+                    } else if !res.default_character.is_empty() {
                         res.default_character.clone()
                     } else {
                         self.characters.first().cloned().unwrap_or_default()
@@ -732,7 +922,7 @@ impl SkubChatApp {
                     let _ = storage::save_account(SavedAccount {
                         account: res.account,
                         password: self.password_input.clone(),
-                        last_character: Some(self.selected_character.clone()),
+                        last_character: prev_last_char,
                     });
                     self.saved_accounts = storage::load_saved_accounts();
                     self.view = View::Characters;
@@ -746,7 +936,16 @@ impl SkubChatApp {
                 }
                 BgResult::Connected(Err(err)) => {
                     self.loading = false;
-                    self.error = Some(err);
+                    self.connected = false;
+                    self.error = Some(err.clone());
+                    if self.view == View::Chat
+                        && self.allow_auto_reconnect
+                        && !self.character.is_empty()
+                    {
+                        self.reconnect_at =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+                        self.add_console(format!("Reconnect failed ({err}). Retrying in 30s..."));
+                    }
                 }
                 BgResult::Profile(name, res) => {
                     if let Some(ModalState::Profile {
@@ -891,6 +1090,10 @@ impl SkubChatApp {
         match ev.cmd.as_str() {
             "IDN" => {
                 self.view = View::Chat;
+                self.connected = true;
+                self.allow_auto_reconnect = true;
+                self.reconnect_at = None;
+                self.reconnect_attempt = 0;
                 let char_name = data
                     .get("character")
                     .and_then(|v| v.as_str())
@@ -1038,6 +1241,73 @@ impl SkubChatApp {
                     data.get("character").and_then(|v| v.as_str()),
                 ) {
                     ch.ops.remove(&who.to_lowercase());
+                }
+            }
+            "CBL" => {
+                let id = data.get("channel").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let list: Vec<String> = data
+                    .get("banlist")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let msg = if list.is_empty() {
+                    "Channel banlist is empty.".to_string()
+                } else {
+                    format!("Channel banlist: {}", list.join(", "))
+                };
+                self.push_channel_msg(
+                    &id,
+                    ChatMessage {
+                        timestamp: Self::now_time(),
+                        sender: "System".to_string(),
+                        message: msg,
+                        msg_type: "system".to_string(),
+                        mention: false,
+                    },
+                );
+            }
+            "CKU" | "CBU" | "CTU" => {
+                let id = data.get("channel").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let who = data.get("character").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let op = data.get("operator").and_then(|v| v.as_str()).unwrap_or("Moderator");
+                if let Some(ch) = self.joined_channels.get_mut(&id) {
+                    ch.users.remove(&who);
+                }
+                let action_text = match ev.cmd.as_str() {
+                    "CKU" => format!("{who} was kicked from the channel by {op}."),
+                    "CBU" => format!("{who} was banned from the channel by {op}."),
+                    _ => {
+                        let len = data.get("length").and_then(|v| v.as_u64()).unwrap_or(0);
+                        format!("{who} was timed out for {len} minute(s) by {op}.")
+                    }
+                };
+                if !who.is_empty() {
+                    self.push_channel_msg(
+                        &id,
+                        ChatMessage {
+                            timestamp: Self::now_time(),
+                            sender: "System".to_string(),
+                            message: action_text,
+                            msg_type: "system".to_string(),
+                            mention: false,
+                        },
+                    );
+                }
+            }
+            "CSO" => {
+                let id = data.get("channel").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let who = data.get("character").and_then(|v| v.as_str()).unwrap_or("");
+                if !who.is_empty() {
+                    self.push_channel_msg(
+                        &id,
+                        ChatMessage {
+                            timestamp: Self::now_time(),
+                            sender: "System".to_string(),
+                            message: format!("{who} is now the channel owner."),
+                            msg_type: "system".to_string(),
+                            mention: false,
+                        },
+                    );
                 }
             }
             "CHA" => {
@@ -1190,6 +1460,10 @@ impl SkubChatApp {
             "ERR" => {
                 let num = data.get("number").and_then(|v| v.as_i64()).unwrap_or(0);
                 let msg = data.get("message").and_then(|v| v.as_str()).unwrap_or("Error");
+                if matches!(num, 2 | 9 | 30 | 31 | 33 | 39 | 40) {
+                    self.allow_auto_reconnect = false;
+                    self.reconnect_at = None;
+                }
                 self.add_console(format!("Error ({num}): {msg}"));
             }
             "SYS" => {
@@ -1222,7 +1496,20 @@ impl SkubChatApp {
                 }
             }
             "DISCONNECTED" => {
-                self.add_console("Disconnected from F-Chat server.");
+                self.connected = false;
+                if self.view == View::Chat
+                    && self.allow_auto_reconnect
+                    && !self.character.is_empty()
+                {
+                    let delay = if self.reconnect_attempt == 0 { 10 } else { 30 };
+                    self.reconnect_at =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(delay));
+                    self.add_console(format!(
+                        "Disconnected from F-Chat server. Reconnecting in {delay}s..."
+                    ));
+                } else {
+                    self.add_console("Disconnected from F-Chat server.");
+                }
             }
             _ => {}
         }
@@ -1337,8 +1624,109 @@ impl SkubChatApp {
                     }
                     return;
                 }
+                "kick" if !rest.is_empty() => {
+                    if let ActiveTab::Channel(ch_id) = &self.active_tab {
+                        self.send_cmd("CKU", Some(json!({ "channel": ch_id, "character": rest })));
+                    }
+                    return;
+                }
+                "ban" if !rest.is_empty() => {
+                    if let ActiveTab::Channel(ch_id) = &self.active_tab {
+                        self.send_cmd("CBU", Some(json!({ "channel": ch_id, "character": rest })));
+                    }
+                    return;
+                }
+                "unban" if !rest.is_empty() => {
+                    if let ActiveTab::Channel(ch_id) = &self.active_tab {
+                        self.send_cmd("CUB", Some(json!({ "channel": ch_id, "character": rest })));
+                    }
+                    return;
+                }
+                "timeout" if !rest.is_empty() => {
+                    if let ActiveTab::Channel(ch_id) = &self.active_tab {
+                        if let Some((target, mins)) = Self::parse_timeout_args(rest) {
+                            self.send_cmd(
+                                "CTU",
+                                Some(json!({ "channel": ch_id, "character": target, "length": mins })),
+                            );
+                        } else {
+                            self.add_console("Usage: /timeout <character>, <minutes>");
+                        }
+                    }
+                    return;
+                }
+                "op" if !rest.is_empty() => {
+                    if let ActiveTab::Channel(ch_id) = &self.active_tab {
+                        self.send_cmd("COA", Some(json!({ "channel": ch_id, "character": rest })));
+                    }
+                    return;
+                }
+                "deop" if !rest.is_empty() => {
+                    if let ActiveTab::Channel(ch_id) = &self.active_tab {
+                        self.send_cmd("COR", Some(json!({ "channel": ch_id, "character": rest })));
+                    }
+                    return;
+                }
+                "setowner" if !rest.is_empty() => {
+                    if let ActiveTab::Channel(ch_id) = &self.active_tab {
+                        self.send_cmd("CSO", Some(json!({ "channel": ch_id, "character": rest })));
+                    }
+                    return;
+                }
+                "setdescription" => {
+                    if let ActiveTab::Channel(ch_id) = &self.active_tab {
+                        self.send_cmd("CDS", Some(json!({ "channel": ch_id, "description": rest })));
+                    }
+                    return;
+                }
+                "setmode" if !rest.is_empty() => {
+                    if let ActiveTab::Channel(ch_id) = &self.active_tab {
+                        let mode = rest.to_lowercase();
+                        if matches!(mode.as_str(), "chat" | "ads" | "both") {
+                            self.send_cmd("RMO", Some(json!({ "channel": ch_id, "mode": mode })));
+                        } else {
+                            self.add_console("Usage: /setmode <chat|ads|both>");
+                        }
+                    }
+                    return;
+                }
+                "makeroom" if !rest.is_empty() => {
+                    self.send_cmd("CCR", Some(json!({ "channel": rest })));
+                    return;
+                }
+                "openroom" => {
+                    if let ActiveTab::Channel(ch_id) = &self.active_tab {
+                        self.send_cmd("RST", Some(json!({ "channel": ch_id, "status": "public" })));
+                    }
+                    return;
+                }
+                "closeroom" => {
+                    if let ActiveTab::Channel(ch_id) = &self.active_tab {
+                        self.send_cmd("RST", Some(json!({ "channel": ch_id, "status": "private" })));
+                    }
+                    return;
+                }
+                "banlist" => {
+                    if let ActiveTab::Channel(ch_id) = &self.active_tab {
+                        self.send_cmd("CBL", Some(json!({ "channel": ch_id })));
+                    }
+                    return;
+                }
+                "oplist" => {
+                    if let ActiveTab::Channel(ch_id) = &self.active_tab {
+                        self.send_cmd("COL", Some(json!({ "channel": ch_id })));
+                    }
+                    return;
+                }
+                "invite" if !rest.is_empty() => {
+                    if let ActiveTab::Channel(ch_id) = &self.active_tab {
+                        self.send_cmd("CIU", Some(json!({ "channel": ch_id, "character": rest })));
+                    }
+                    return;
+                }
                 "help" => {
-                    self.add_console("Commands: /join <channel>, /priv <char>, /ad <msg>, /me <action>, /status <online|looking|busy|away|dnd> [msg], /roll [dice], /ignore <char>, /unignore <char>, /clear");
+                    self.add_console("User commands: /join <channel>, /priv <char>, /ad <msg>, /me <action>, /status <online|looking|busy|away|dnd> [msg], /roll [dice], /ignore <char>, /unignore <char>, /clear");
+                    self.add_console("Channel admin commands: /kick <char>, /ban <char>, /unban <char>, /timeout <char>, <mins>, /op <char>, /deop <char>, /setowner <char>, /setdescription <text>, /setmode <chat|ads|both>, /makeroom <title>, /openroom, /closeroom, /banlist, /oplist, /invite <char>");
                     return;
                 }
                 _ => {}
@@ -1474,7 +1862,7 @@ impl SkubChatApp {
                     .inner_margin(24.0)
                     .rounding(10.0)
                     .show(ui, |ui| {
-                        ui.set_width(560.0);
+                        ui.set_width(580.0);
                         ui.heading("Select Character");
                         ui.label(RichText::new(format!("Logged in as {}", self.account)).weak());
                         ui.add_space(8.0);
@@ -1484,33 +1872,80 @@ impl SkubChatApp {
                             ui.add_space(6.0);
                         }
 
+                        if !self.last_logged_character.is_empty() {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                        }
+                        let glow_pulse = (ctx.input(|i| i.time) * 2.4).sin() as f32 * 0.5 + 0.5;
+
                         let mut connect_now: Option<String> = None;
                         ScrollArea::vertical().id_salt("char_select_scroll").max_height(360.0).show(ui, |ui| {
                             egui::Grid::new("char_select_grid")
                                 .num_columns(2)
-                                .spacing([16.0, 10.0])
+                                .spacing([16.0, 12.0])
                                 .show(ui, |ui| {
                                     for (idx, ch) in self.characters.iter().enumerate() {
                                         let selected = self.selected_character == *ch;
-                                        ui.horizontal(|ui| {
-                                            let img_resp = ui.add(
-                                                egui::Image::new(Self::avatar_url(ch))
-                                                    .fit_to_exact_size(Vec2::splat(56.0))
-                                                    .rounding(8.0)
-                                                    .sense(egui::Sense::click()),
-                                            );
-                                            let lbl_resp = ui.selectable_label(
-                                                selected,
-                                                RichText::new(ch).family(bold_family()).strong(),
-                                            );
-                                            if img_resp.clicked() || lbl_resp.clicked() {
-                                                self.selected_character = ch.clone();
-                                            }
-                                            if img_resp.double_clicked() || lbl_resp.double_clicked() {
-                                                self.selected_character = ch.clone();
-                                                connect_now = Some(ch.clone());
-                                            }
+                                        let is_last_logged = !self.last_logged_character.is_empty()
+                                            && *ch == self.last_logged_character;
+
+                                        let mut card_frame = egui::Frame::none()
+                                            .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                                            .rounding(10.0);
+                                        if is_last_logged {
+                                            let fill_a = (20.0 + glow_pulse * 14.0) as u8;
+                                            let border_a = (195.0 + glow_pulse * 60.0) as u8;
+                                            card_frame = card_frame
+                                                .fill(Color32::from_rgba_unmultiplied(255, 195, 50, fill_a))
+                                                .stroke(Stroke::new(
+                                                    1.6_f32,
+                                                    Color32::from_rgba_unmultiplied(255, 215, 85, border_a),
+                                                ));
+                                        }
+
+                                        let frame_resp = card_frame.show(ui, |ui| {
+                                            ui.set_width(248.0);
+                                            ui.horizontal(|ui| {
+                                                let img_resp = ui.add(
+                                                    egui::Image::new(Self::avatar_url(ch))
+                                                        .fit_to_exact_size(Vec2::splat(56.0))
+                                                        .rounding(8.0)
+                                                        .sense(egui::Sense::click()),
+                                                );
+                                                let name_rt = if is_last_logged {
+                                                    RichText::new(ch)
+                                                        .family(bold_family())
+                                                        .strong()
+                                                        .color(Color32::from_rgb(255, 224, 125))
+                                                } else {
+                                                    RichText::new(ch).family(bold_family()).strong()
+                                                };
+                                                let lbl_resp = ui.selectable_label(selected, name_rt);
+                                                if img_resp.clicked() || lbl_resp.clicked() {
+                                                    self.selected_character = ch.clone();
+                                                }
+                                                if img_resp.double_clicked() || lbl_resp.double_clicked() {
+                                                    self.selected_character = ch.clone();
+                                                    connect_now = Some(ch.clone());
+                                                }
+                                            });
                                         });
+
+                                        if is_last_logged {
+                                            let rect = frame_resp.response.rect;
+                                            let painter = ui.painter();
+                                            for (expand, base_a) in [(6.5_f32, 16.0_f32), (4.0, 32.0), (2.0, 58.0)] {
+                                                let alpha = (base_a + glow_pulse * (base_a * 0.45)).min(255.0) as u8;
+                                                painter.rect_stroke(
+                                                    rect.expand(expand),
+                                                    10.0 + expand * 0.6,
+                                                    Stroke::new(
+                                                        2.2_f32,
+                                                        Color32::from_rgba_unmultiplied(255, 200, 55, alpha),
+                                                    ),
+                                                );
+                                            }
+                                        }
+
                                         if idx % 2 == 1 {
                                             ui.end_row();
                                         }
@@ -1591,6 +2026,37 @@ impl SkubChatApp {
                             format!("{} — {}", self.my_status, self.my_statusmsg)
                         };
                         ui.label(RichText::new(st_text).small().weak());
+                        if self.connected {
+                            ui.label(
+                                RichText::new("● Connected")
+                                    .small()
+                                    .color(Color32::from_rgb(70, 210, 110)),
+                            );
+                        } else if self.loading {
+                            ui.label(
+                                RichText::new("● Connecting...")
+                                    .small()
+                                    .color(Color32::from_rgb(245, 195, 65)),
+                            );
+                        } else {
+                            let wait_secs = self.reconnect_at.map(|at| {
+                                at.saturating_duration_since(std::time::Instant::now())
+                                    .as_secs()
+                            });
+                            let label = match wait_secs {
+                                Some(s) => format!("● Reconnecting in {s}s"),
+                                None => "● Disconnected".to_string(),
+                            };
+                            ui.label(
+                                RichText::new(label)
+                                    .small()
+                                    .color(Color32::from_rgb(255, 105, 105)),
+                            );
+                            if ui.small_button("Reconnect Now").clicked() && !self.character.is_empty() {
+                                let ch = self.character.clone();
+                                self.start_connect(ctx, ch);
+                            }
+                        }
                     });
                 });
                 ui.separator();
@@ -1741,7 +2207,7 @@ impl SkubChatApp {
                         } else {
                             title.clone()
                         };
-                        egui::Frame::none()
+                        let frame_resp = egui::Frame::none()
                             .fill(row_fill)
                             .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 55, 64)))
                             .rounding(3.0)
@@ -1749,6 +2215,35 @@ impl SkubChatApp {
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.horizontal(|ui| {
+                                    let row_w = ui.available_width();
+                                    let btn_reserve = 46.0_f32;
+                                    let label_w = (row_w - btn_reserve).max(60.0);
+                                    let (lbl_rect, lbl_resp) = ui.allocate_exact_size(
+                                        Vec2::new(label_w, 20.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let mut child = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(lbl_rect)
+                                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                                    );
+                                    let text_resp = child.add(
+                                        egui::Label::new(RichText::new(label))
+                                            .truncate()
+                                            .selectable(false)
+                                            .sense(egui::Sense::click()),
+                                    );
+                                    let row_resp = lbl_resp.union(text_resp);
+                                    if row_resp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if row_resp.clicked() {
+                                        if let Some(ch) = self.joined_channels.get_mut(&id) {
+                                            ch.unread = 0;
+                                        }
+                                        self.active_tab = ActiveTab::Channel(id.clone());
+                                        ctx.request_repaint();
+                                    }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if ui.small_button("✖").on_hover_text("Leave channel").clicked() {
                                             leave_ch = Some(id.clone());
@@ -1761,24 +2256,10 @@ impl SkubChatApp {
                                         {
                                             toggle_pin_ch = Some(id.clone());
                                         }
-                                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                            if ui
-                                                .add(
-                                                    egui::Label::new(RichText::new(label))
-                                                        .truncate()
-                                                        .sense(egui::Sense::click()),
-                                                )
-                                                .clicked()
-                                            {
-                                                if let Some(ch) = self.joined_channels.get_mut(&id) {
-                                                    ch.unread = 0;
-                                                }
-                                                self.active_tab = ActiveTab::Channel(id.clone());
-                                            }
-                                        });
                                     });
                                 });
                             });
+                        let _ = frame_resp;
                         ui.add_space(2.0);
                     }
                     if let Some(pin_id) = toggle_pin_ch {
@@ -1798,6 +2279,7 @@ impl SkubChatApp {
                 ui.horizontal(|ui| {
                     if ui.button("Settings").clicked() {
                         self.modal = Some(ModalState::Settings {
+                            theme: self.settings.theme.clone(),
                             font_size: self.settings.font_size,
                             panel_opacity: self.settings.chat_panel_opacity,
                             bubble_opacity: self.settings.chat_bubble_opacity,
@@ -1805,13 +2287,20 @@ impl SkubChatApp {
                             bg_url: self.settings.chat_bg_url.clone(),
                             bg_volume: self.settings.chat_bg_volume,
                             show_avatars: self.settings.show_avatars,
+                            avatar_size: self.settings.avatar_size.clamp(20, 100),
                             show_eicons: self.settings.show_eicons,
+                            eicon_size: self.settings.eicon_size.clamp(50, 250),
                             log_messages: self.settings.log_messages,
                             highlights: self.settings.highlight_words.join(", "),
                         });
                     }
                     if ui.button("Logout").clicked() {
                         self.video_bg.stop();
+                        self.pending_forget_all = true;
+                        self.connected = false;
+                        self.allow_auto_reconnect = false;
+                        self.reconnect_at = None;
+                        self.reconnect_attempt = 0;
                         let ws = self.ws.clone();
                         self.rt.spawn(async move {
                             ws.disconnect().await;
@@ -1837,38 +2326,38 @@ impl SkubChatApp {
             _ => HashSet::new(),
         };
 
-        let members: Vec<String> = match &self.active_tab {
-            ActiveTab::Channel(id) => self
-                .joined_channels
-                .get(id)
-                .map(|c| {
-                    let mut v: Vec<String> = c.users.iter().cloned().collect();
-                    v.sort_by(|a, b| {
-                        let a_low = a.to_lowercase();
-                        let b_low = b.to_lowercase();
-                        let rank = |low: &str| -> u8 {
-                            if ch_ops_set.contains(low) || self.global_ops.contains(low) {
-                                0
-                            } else if self.friends.contains(low) {
+        let now_list_t = ctx.input(|i| i.time);
+        if self.cached_list_tab != self.active_tab || now_list_t - self.last_list_rebuild > 0.75 {
+            self.cached_list_tab = self.active_tab.clone();
+            self.last_list_rebuild = now_list_t;
+
+            self.cached_members = match &self.active_tab {
+                ActiveTab::Channel(id) => self
+                    .joined_channels
+                    .get(id)
+                    .map(|c| {
+                        let mut v: Vec<String> = c.users.iter().cloned().collect();
+                        v.sort_by_cached_key(|name| {
+                            let low = name.to_lowercase();
+                            let rank = if ch_ops_set.contains(&low) || self.global_ops.contains(&low) {
+                                0u8
+                            } else if self.friends.contains(&low) {
                                 1
-                            } else if self.bookmarks.contains(low) {
+                            } else if self.bookmarks.contains(&low) {
                                 2
                             } else {
                                 3
-                            }
-                        };
-                        rank(&a_low).cmp(&rank(&b_low)).then_with(|| a_low.cmp(&b_low))
-                    });
-                    v
-                })
-                .unwrap_or_default(),
-            ActiveTab::Pm(peer) => vec![peer.clone(), self.character.clone()],
-            ActiveTab::Console => Vec::new(),
-        };
+                            };
+                            (rank, low)
+                        });
+                        v
+                    })
+                    .unwrap_or_default(),
+                ActiveTab::Pm(peer) => vec![peer.clone(), self.character.clone()],
+                ActiveTab::Console => Vec::new(),
+            };
 
-        egui::SidePanel::right("hz_members")
-            .exact_width(250.0)
-            .show(ctx, |ui| {
+            if self.right_tab == RightPanelTab::FriendsBookmarks || self.cached_fb_list.is_empty() {
                 let mut fb_map: BTreeMap<String, String> = BTreeMap::new();
                 for f in &self.friends {
                     fb_map.insert(f.clone(), f.clone());
@@ -1883,23 +2372,24 @@ impl SkubChatApp {
                     }
                 }
                 let mut fb_list: Vec<String> = fb_map.into_values().collect();
-                fb_list.sort_by(|a, b| {
-                    let a_on = self.online_users.contains_key(a);
-                    let b_on = self.online_users.contains_key(b);
-                    let a_low = a.to_lowercase();
-                    let b_low = b.to_lowercase();
-                    let a_f = self.friends.contains(&a_low);
-                    let b_f = self.friends.contains(&b_low);
-                    b_on.cmp(&a_on)
-                        .then_with(|| b_f.cmp(&a_f))
-                        .then_with(|| a_low.cmp(&b_low))
+                fb_list.sort_by_cached_key(|name| {
+                    let is_on = self.online_users.contains_key(name);
+                    let low = name.to_lowercase();
+                    let is_f = self.friends.contains(&low);
+                    (!is_on, !is_f, low)
                 });
+                self.cached_fb_list = fb_list;
+            }
+        }
 
+        egui::SidePanel::right("hz_members")
+            .exact_width(250.0)
+            .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui
                         .selectable_label(
                             self.right_tab == RightPanelTab::Members,
-                            format!("Members ({})", members.len()),
+                            format!("Members ({})", self.cached_members.len()),
                         )
                         .clicked()
                     {
@@ -1908,7 +2398,7 @@ impl SkubChatApp {
                     if ui
                         .selectable_label(
                             self.right_tab == RightPanelTab::FriendsBookmarks,
-                            format!("Friends ({})", fb_list.len()),
+                            format!("Friends ({})", self.cached_fb_list.len()),
                         )
                         .clicked()
                     {
@@ -1917,96 +2407,113 @@ impl SkubChatApp {
                 });
                 ui.separator();
 
+                let row_h = (self.settings.font_size.clamp(10, 24) as f32 + 10.0).max(24.0);
+                let name_font = egui::FontId::new(
+                    self.settings.font_size.clamp(10, 24) as f32,
+                    bold_family(),
+                );
                 match self.right_tab {
                     RightPanelTab::Members => {
-                        ScrollArea::vertical().id_salt("members_scroll").show(ui, |ui| {
-                            for name in &members {
-                                let low = name.to_lowercase();
-                                let is_op = ch_ops_set.contains(&low) || self.global_ops.contains(&low);
-                                let is_friend = self.friends.contains(&low);
-                                let is_bookmark = self.bookmarks.contains(&low);
-                                let u = self.online_users.get(name);
-                                let gender = u.map(|x| x.gender.as_str()).unwrap_or("None");
-                                let status = u.map(|x| x.status.as_str()).unwrap_or("online");
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    ui.colored_label(Self::status_color(status), "●");
-                                    if is_op {
-                                        ui.colored_label(Color32::from_rgb(255, 215, 0), "🛡")
-                                            .on_hover_text("Channel Moderator");
-                                    }
-                                    if is_friend {
-                                        ui.colored_label(Color32::from_rgb(255, 105, 180), "♥")
-                                            .on_hover_text("Friend");
-                                    }
-                                    if is_bookmark {
-                                        ui.colored_label(Color32::from_rgb(255, 215, 0), "★")
-                                            .on_hover_text("Bookmarked");
-                                    }
-                                    let resp = ui.link(
-                                        RichText::new(name)
-                                            .family(bold_family())
-                                            .strong()
-                                            .color(Self::gender_color(gender)),
-                                    );
-                                    attach_user_context_menu(
-                                        &resp,
-                                        name,
-                                        &self.character,
-                                        self.user_menu_flags(name),
-                                        &mut pending_user_menu,
-                                    );
-                                    if resp.clicked() {
-                                        pending_open_profile = Some(name.clone());
-                                    }
-                                });
-                            }
-                        });
+                        ScrollArea::vertical()
+                            .id_salt("members_scroll")
+                            .auto_shrink([false, false])
+                            .show_rows(
+                            ui,
+                            row_h,
+                            self.cached_members.len(),
+                            |ui, row_range| {
+                                for name in &self.cached_members[row_range] {
+                                    let low = name.to_lowercase();
+                                    let is_op = ch_ops_set.contains(&low) || self.global_ops.contains(&low);
+                                    let is_friend = self.friends.contains(&low);
+                                    let is_bookmark = self.bookmarks.contains(&low);
+                                    let u = self.online_users.get(name);
+                                    let gender = u.map(|x| x.gender.as_str()).unwrap_or("None");
+                                    let status = u.map(|x| x.status.as_str()).unwrap_or("online");
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.colored_label(Self::status_color(status), "●");
+                                        if is_op {
+                                            ui.colored_label(Color32::from_rgb(255, 215, 0), "🛡")
+                                                .on_hover_text("Channel Moderator");
+                                        }
+                                        if is_friend {
+                                            ui.colored_label(Color32::from_rgb(255, 105, 180), "♥")
+                                                .on_hover_text("Friend");
+                                        }
+                                        if is_bookmark {
+                                            ui.colored_label(Color32::from_rgb(255, 215, 0), "★")
+                                                .on_hover_text("Bookmarked");
+                                        }
+                                        let resp = outlined_gender_name(
+                                            ui,
+                                            name,
+                                            name_font.clone(),
+                                            Self::gender_color(gender),
+                                            false,
+                                        );
+                                        attach_user_context_menu(
+                                            &resp,
+                                            name,
+                                            &self.character,
+                                            self.user_menu_flags(name),
+                                            &mut pending_user_menu,
+                                        );
+                                        if resp.clicked() {
+                                            pending_open_profile = Some(name.clone());
+                                        }
+                                    });
+                                }
+                            },
+                        );
                     }
                     RightPanelTab::FriendsBookmarks => {
-                        ScrollArea::vertical().id_salt("friends_bookmarks_scroll").show(ui, |ui| {
-                            for name in &fb_list {
-                                let low = name.to_lowercase();
-                                let is_friend = self.friends.contains(&low);
-                                let is_bookmark = self.bookmarks.contains(&low);
-                                let u = self.online_users.get(name);
-                                let gender = u.map(|x| x.gender.as_str()).unwrap_or("None");
-                                let status = u.map(|x| x.status.as_str()).unwrap_or("offline");
-                                let color = if u.is_some() {
-                                    Self::gender_color(gender)
-                                } else {
-                                    Color32::from_rgb(130, 134, 142)
-                                };
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    ui.colored_label(Self::status_color(status), "●");
-                                    if is_friend {
-                                        ui.colored_label(Color32::from_rgb(255, 105, 180), "♥")
-                                            .on_hover_text("Friend");
-                                    }
-                                    if is_bookmark {
-                                        ui.colored_label(Color32::from_rgb(255, 215, 0), "★")
-                                            .on_hover_text("Bookmarked");
-                                    }
-                                    let resp = ui.link(
-                                        RichText::new(name)
-                                            .family(bold_family())
-                                            .strong()
-                                            .color(color),
-                                    );
-                                    attach_user_context_menu(
-                                        &resp,
-                                        name,
-                                        &self.character,
-                                        self.user_menu_flags(name),
-                                        &mut pending_user_menu,
-                                    );
-                                    if resp.clicked() {
-                                        pending_open_profile = Some(name.clone());
-                                    }
-                                });
-                            }
-                        });
+                        ScrollArea::vertical()
+                            .id_salt("friends_bookmarks_scroll")
+                            .auto_shrink([false, false])
+                            .show_rows(
+                            ui,
+                            row_h,
+                            self.cached_fb_list.len(),
+                            |ui, row_range| {
+                                for name in &self.cached_fb_list[row_range] {
+                                    let low = name.to_lowercase();
+                                    let is_friend = self.friends.contains(&low);
+                                    let is_bookmark = self.bookmarks.contains(&low);
+                                    let u = self.online_users.get(name);
+                                    let gender = u.map(|x| x.gender.as_str()).unwrap_or("None");
+                                    let status = u.map(|x| x.status.as_str()).unwrap_or("offline");
+                                    let color = if u.is_some() {
+                                        Self::gender_color(gender)
+                                    } else {
+                                        Color32::from_rgb(130, 134, 142)
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.colored_label(Self::status_color(status), "●");
+                                        if is_friend {
+                                            ui.colored_label(Color32::from_rgb(255, 105, 180), "♥")
+                                                .on_hover_text("Friend");
+                                        }
+                                        if is_bookmark {
+                                            ui.colored_label(Color32::from_rgb(255, 215, 0), "★")
+                                                .on_hover_text("Bookmarked");
+                                        }
+                                        let resp = outlined_gender_name(ui, name, name_font.clone(), color, false);
+                                        attach_user_context_menu(
+                                            &resp,
+                                            name,
+                                            &self.character,
+                                            self.user_menu_flags(name),
+                                            &mut pending_user_menu,
+                                        );
+                                        if resp.clicked() {
+                                            pending_open_profile = Some(name.clone());
+                                        }
+                                    });
+                                }
+                            },
+                        );
                     }
                 }
             });
@@ -2142,6 +2649,7 @@ impl SkubChatApp {
                                 ui,
                                 &self.chat_input,
                                 self.settings.show_eicons,
+                                self.settings.eicon_size.clamp(50, 250) as f32,
                                 &self.character,
                                 &|u| self.user_menu_flags(u),
                             );
@@ -2364,6 +2872,7 @@ impl SkubChatApp {
                                 ui,
                                 &topic,
                                 self.settings.show_eicons,
+                                self.settings.eicon_size.clamp(50, 250) as f32,
                                 &my_char,
                                 &|u| self.user_menu_flags(u),
                             ) {
@@ -2409,23 +2918,77 @@ impl SkubChatApp {
             };
 
             let alpha = ((active_bubble_opacity.min(100) as f32 / 100.0) * 255.0) as u8;
-            let bubble_fill = Color32::from_rgba_unmultiplied(24, 26, 32, alpha);
+            let pc = self.active_theme.panel_color;
+            let bubble_fill = Color32::from_rgba_unmultiplied(pc[0], pc[1], pc[2], alpha);
+            let bubble_stroke = if self.active_theme.is_dark {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+            } else {
+                Color32::from_rgba_unmultiplied(0, 0, 0, 28)
+            };
+
+            let mut new_heights: Vec<(u64, f32)> = Vec::new();
+            let mut visible_img_urls: Vec<String> = Vec::new();
+            let avail_w = ui.available_width();
+            let show_avatars = self.settings.show_avatars;
+            let show_eicons = self.settings.show_eicons;
 
             ScrollArea::vertical()
                 .id_salt("messages_scroll")
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
+                .show_viewport(ui, |ui, viewport| {
+                    ui.set_min_width(avail_w);
+                    let mut cur_y = 0.0_f32;
                     for m in &msgs {
+                        let key = {
+                            use std::hash::{Hash, Hasher};
+                            let mut h = std::collections::hash_map::DefaultHasher::new();
+                            m.timestamp.hash(&mut h);
+                            m.sender.hash(&mut h);
+                            m.message.hash(&mut h);
+                            m.msg_type.hash(&mut h);
+                            h.finish()
+                        };
+                        if let Some(&cached_h) = self.msg_heights.get(&key) {
+                            if cur_y + cached_h < viewport.min.y - 250.0
+                                || cur_y > viewport.max.y + 250.0
+                            {
+                                ui.add_space(cached_h + 2.0);
+                                cur_y += cached_h + 2.0;
+                                continue;
+                            }
+                        }
+
+                        if show_avatars && m.msg_type != "system" && !m.sender.is_empty() {
+                            visible_img_urls.push(Self::avatar_url(&m.sender));
+                        }
+                        if show_eicons {
+                            let lower = m.message.to_lowercase();
+                            let mut pos = 0;
+                            while let Some(s) = lower[pos..].find("[eicon]") {
+                                let start = pos + s + 7;
+                                if let Some(e) = lower[start..].find("[/eicon]") {
+                                    let ename = m.message[start..start + e].trim().to_lowercase();
+                                    if !ename.is_empty() {
+                                        visible_img_urls.push(format!(
+                                            "https://static.f-list.net/images/eicon/{ename}.gif"
+                                        ));
+                                    }
+                                    pos = start + e + 8;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+
                         let fill = if m.mention {
                             Color32::from_rgba_unmultiplied(70, 58, 22, alpha.max(180))
                         } else {
                             bubble_fill
                         };
-                        egui::Frame::none()
+                        let frame_resp = egui::Frame::none()
                             .fill(fill)
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)))
+                            .stroke(Stroke::new(1.0_f32, bubble_stroke))
                             .rounding(12.0)
                             .inner_margin(egui::Margin::symmetric(10.0, 6.0))
                             .show(ui, |ui| {
@@ -2436,15 +2999,17 @@ impl SkubChatApp {
                                     .map(|u| u.gender.as_str())
                                     .unwrap_or("None");
                                 let is_action = m.message.starts_with("/me ");
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
                                     let sender_flags = self.user_menu_flags(&m.sender);
                                     if self.settings.show_avatars
                                         && m.msg_type != "system"
                                         && !m.sender.is_empty()
                                     {
+                                        let av_size = self.settings.avatar_size.clamp(20, 100) as f32;
                                         let av_resp = ui.add(
                                             egui::Image::new(Self::avatar_url(&m.sender))
-                                                .fit_to_exact_size(Vec2::splat(28.0))
+                                                .fit_to_exact_size(Vec2::splat(av_size))
                                                 .rounding(4.0)
                                                 .sense(egui::Sense::click()),
                                         );
@@ -2459,83 +3024,100 @@ impl SkubChatApp {
                                             pending_open_profile = Some(m.sender.clone());
                                         }
                                     }
-                                    ui.vertical(|ui| {
-                                        if is_action {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.label(RichText::new(format!("[{}]", m.timestamp)).small().weak());
-                                                let sender_resp = ui.link(
-                                                    RichText::new(format!("*{}", m.sender))
-                                                        .family(bold_family())
-                                                        .strong()
-                                                        .italics()
-                                                        .color(Self::gender_color(gender)),
-                                                );
-                                                attach_user_context_menu(
-                                                    &sender_resp,
-                                                    &m.sender,
-                                                    &self.character,
-                                                    sender_flags,
-                                                    &mut pending_user_menu,
-                                                );
-                                                if sender_resp.clicked() {
-                                                    pending_open_profile = Some(m.sender.clone());
-                                                }
-                                                let body = &m.message[4..];
-                                                if let Some(act) = render_bbcode_styled(
-                                                    ui,
-                                                    body,
-                                                    self.settings.show_eicons,
-                                                    true,
-                                                    &self.character,
-                                                    &|u| self.user_menu_flags(u),
-                                                ) {
-                                                    match act {
-                                                        BbAction::OpenProfile(p) => pending_open_profile = Some(p),
-                                                        BbAction::JoinChannel(c) => pending_join_channel = Some(c),
-                                                        BbAction::UserMenu(um) => pending_user_menu = Some(um),
-                                                    }
-                                                }
-                                            });
-                                        } else {
-                                            ui.horizontal(|ui| {
-                                                let sender_resp = ui.link(
-                                                    RichText::new(&m.sender)
-                                                        .family(bold_family())
-                                                        .strong()
-                                                        .color(Self::gender_color(gender)),
-                                                );
-                                                attach_user_context_menu(
-                                                    &sender_resp,
-                                                    &m.sender,
-                                                    &self.character,
-                                                    sender_flags,
-                                                    &mut pending_user_menu,
-                                                );
-                                                if sender_resp.clicked() {
-                                                    pending_open_profile = Some(m.sender.clone());
-                                                }
-                                                ui.label(RichText::new(&m.timestamp).small().weak());
-                                            });
-                                            if let Some(act) = render_bbcode(
-                                                ui,
-                                                &m.message,
-                                                self.settings.show_eicons,
-                                                &self.character,
-                                                &|u| self.user_menu_flags(u),
-                                            ) {
-                                                match act {
-                                                    BbAction::OpenProfile(p) => pending_open_profile = Some(p),
-                                                    BbAction::JoinChannel(c) => pending_join_channel = Some(c),
-                                                    BbAction::UserMenu(um) => pending_user_menu = Some(um),
-                                                }
+                                    if !m.timestamp.is_empty() {
+                                        ui.label(RichText::new(format!("[{}]", m.timestamp)).small().weak());
+                                    }
+                                    let name_font = egui::FontId::new(
+                                        self.settings.font_size.clamp(10, 24) as f32,
+                                        bold_family(),
+                                    );
+                                    if is_action {
+                                        let sender_resp = outlined_gender_name(
+                                            ui,
+                                            &format!("*{}", m.sender),
+                                            name_font,
+                                            Self::gender_color(gender),
+                                            true,
+                                        );
+                                        attach_user_context_menu(
+                                            &sender_resp,
+                                            &m.sender,
+                                            &self.character,
+                                            sender_flags,
+                                            &mut pending_user_menu,
+                                        );
+                                        if sender_resp.clicked() {
+                                            pending_open_profile = Some(m.sender.clone());
+                                        }
+                                        let body = &m.message[4..];
+                                        if let Some(act) = render_bbcode_styled(
+                                            ui,
+                                            body,
+                                            self.settings.show_eicons,
+                                            self.settings.eicon_size.clamp(50, 250) as f32,
+                                            true,
+                                            &self.character,
+                                            &|u| self.user_menu_flags(u),
+                                        ) {
+                                            match act {
+                                                BbAction::OpenProfile(p) => pending_open_profile = Some(p),
+                                                BbAction::JoinChannel(c) => pending_join_channel = Some(c),
+                                                BbAction::UserMenu(um) => pending_user_menu = Some(um),
                                             }
                                         }
-                                    });
+                                    } else {
+                                        if !m.sender.is_empty() {
+                                            let sender_resp = outlined_gender_name(
+                                                ui,
+                                                &format!("{}:", m.sender),
+                                                name_font,
+                                                Self::gender_color(gender),
+                                                false,
+                                            );
+                                            attach_user_context_menu(
+                                                &sender_resp,
+                                                &m.sender,
+                                                &self.character,
+                                                sender_flags,
+                                                &mut pending_user_menu,
+                                            );
+                                            if sender_resp.clicked() {
+                                                pending_open_profile = Some(m.sender.clone());
+                                            }
+                                        }
+                                        if let Some(act) = render_bbcode(
+                                            ui,
+                                            &m.message,
+                                            self.settings.show_eicons,
+                                            self.settings.eicon_size.clamp(50, 250) as f32,
+                                            &self.character,
+                                            &|u| self.user_menu_flags(u),
+                                        ) {
+                                            match act {
+                                                BbAction::OpenProfile(p) => pending_open_profile = Some(p),
+                                                BbAction::JoinChannel(c) => pending_join_channel = Some(c),
+                                                BbAction::UserMenu(um) => pending_user_menu = Some(um),
+                                            }
+                                        }
+                                    }
                                 });
                             });
-                        ui.add_space(4.0);
+                        let actual_h = frame_resp.response.rect.height();
+                        new_heights.push((key, actual_h));
+                        cur_y += actual_h + 2.0;
+                        ui.add_space(2.0);
                     }
                 });
+            if self.msg_heights.len() > 1200 {
+                self.msg_heights.clear();
+            }
+            for (k, h) in new_heights {
+                self.msg_heights.insert(k, h);
+            }
+            let now_t = ctx.input(|i| i.time);
+            for u in visible_img_urls {
+                self.known_chat_images.insert(u, now_t);
+            }
         });
 
         if let Some(p) = pending_open_profile {
@@ -2556,6 +3138,13 @@ impl SkubChatApp {
             return;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if matches!(self.modal, Some(ModalState::Settings { .. })) {
+                self.apply_font_size_val(ctx, self.settings.font_size);
+                self.apply_theme(ctx, &self.active_theme);
+            }
+            for u in self.collect_modal_profile_urls() {
+                ctx.forget_image(&u);
+            }
             self.modal = None;
             return;
         }
@@ -2565,6 +3154,10 @@ impl SkubChatApp {
         let mut open_pm: Option<String> = None;
         let mut save_status: Option<(String, String)> = None;
         let mut save_settings: Option<AppSettings> = None;
+        let mut preview_font: Option<u32> = None;
+        let mut preview_theme: Option<String> = None;
+        let mut reload_themes = false;
+        let mut restore_preview = false;
         let mut trigger_save_memo: Option<(String, String, String)> = None;
         let mut trigger_save_image: Option<(String, String, String)> = None;
         let mut trigger_submit_report: Option<(String, String, String, String, String)> = None;
@@ -2575,6 +3168,8 @@ impl SkubChatApp {
         let ignored_snap = self.ignored.clone();
         let hidden_ads_snap = self.settings.hidden_ads_users.clone();
         let show_eicons_snap = self.settings.show_eicons;
+        let eicon_size_snap = self.settings.eicon_size.clamp(50, 250) as f32;
+        let themes_snap = self.themes.clone();
 
         match &mut self.modal {
             Some(ModalState::Channels { tab_open, filter }) => {
@@ -3029,6 +3624,7 @@ impl SkubChatApp {
                                                                 ui,
                                                                 desc,
                                                                 show_eicons_snap,
+                                                                eicon_size_snap,
                                                                 false,
                                                                 inlines_val,
                                                                 &my_char_snap,
@@ -3081,6 +3677,7 @@ impl SkubChatApp {
                     });
             }
             Some(ModalState::Settings {
+                theme,
                 font_size,
                 panel_opacity,
                 bubble_opacity,
@@ -3088,7 +3685,9 @@ impl SkubChatApp {
                 bg_url,
                 bg_volume,
                 show_avatars,
+                avatar_size,
                 show_eicons,
+                eicon_size,
                 log_messages,
                 highlights,
             }) => {
@@ -3102,11 +3701,42 @@ impl SkubChatApp {
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
-                        ui.add(egui::Slider::new(font_size, 10..=24).text("Font Size (px)"));
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_label("Theme")
+                                .selected_text(theme.as_str())
+                                .show_ui(ui, |ui| {
+                                    for t in &themes_snap {
+                                        let is_sel = t.name.eq_ignore_ascii_case(theme);
+                                        if ui.selectable_label(is_sel, &t.name).clicked() {
+                                            *theme = t.name.clone();
+                                            preview_theme = Some(t.name.clone());
+                                        }
+                                    }
+                                });
+                            if ui.button("Open Folder").clicked() {
+                                let dir = storage::get_themes_dir();
+                                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                            }
+                            if ui.button("Reload").clicked() {
+                                reload_themes = true;
+                            }
+                        });
+                        ui.add_space(6.0);
+
+                        if ui
+                            .add(egui::Slider::new(font_size, 10..=24).text("Font Size (px)"))
+                            .changed()
+                        {
+                            preview_font = Some(*font_size);
+                        }
+                        ui.add_space(4.0);
                         ui.add(egui::Slider::new(log_history_limit, 50..=2000).text("Chatlog History (msgs)"));
+                        ui.add_space(8.0);
+
                         ui.label("Chat Background URL (image, .gif, .webp, .mp4, .webm)");
                         ui.text_edit_singleline(bg_url);
                         if has_bg {
+                            ui.add_space(4.0);
                             ui.add(egui::Slider::new(panel_opacity, 0..=100).text("Chat Opacity (%)"));
                             ui.add(egui::Slider::new(bubble_opacity, 0..=100).text("Bubble Opacity (%)"));
                         }
@@ -3127,15 +3757,38 @@ impl SkubChatApp {
                                 }
                             }
                         }
+                        ui.add_space(8.0);
+
                         ui.checkbox(show_avatars, "Show Avatars");
+                        if *show_avatars {
+                            ui.add(
+                                egui::Slider::new(avatar_size, 20..=100)
+                                    .step_by(10.0)
+                                    .text("Avatar Size (px)"),
+                            );
+                        }
+                        ui.add_space(6.0);
+
                         ui.checkbox(show_eicons, "Show Eicons");
+                        if *show_eicons {
+                            ui.add(
+                                egui::Slider::new(eicon_size, 50..=250)
+                                    .step_by(50.0)
+                                    .text("E-icon Size (px)"),
+                            );
+                        }
+                        ui.add_space(6.0);
+
                         ui.checkbox(log_messages, "Log Messages");
+                        ui.add_space(6.0);
+
                         ui.label("Highlight Words (comma-separated)");
                         ui.text_edit_singleline(highlights);
-                        ui.add_space(8.0);
+                        ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             if ui.button("Save Settings").clicked() {
                                 let mut next = self.settings.clone();
+                                next.theme = theme.clone();
                                 next.font_size = *font_size;
                                 next.chat_panel_opacity = *panel_opacity;
                                 next.chat_bubble_opacity = *bubble_opacity;
@@ -3144,7 +3797,9 @@ impl SkubChatApp {
                                 next.chat_bg_volume = *bg_volume;
                                 next.chat_bg_muted = *bg_volume == 0;
                                 next.show_avatars = *show_avatars;
+                                next.avatar_size = (*avatar_size).clamp(20, 100);
                                 next.show_eicons = *show_eicons;
+                                next.eicon_size = (*eicon_size).clamp(50, 250);
                                 next.log_messages = *log_messages;
                                 next.highlight_words = highlights
                                     .split(',')
@@ -3155,6 +3810,7 @@ impl SkubChatApp {
                                 close_modal = true;
                             }
                             if ui.button("Close").clicked() {
+                                restore_preview = true;
                                 close_modal = true;
                             }
                         });
@@ -3270,6 +3926,9 @@ impl SkubChatApp {
         }
 
         if close_modal {
+            for u in self.collect_modal_profile_urls() {
+                ctx.forget_image(&u);
+            }
             self.modal = None;
         }
         if let Some(ch_id) = join_ch {
@@ -3283,10 +3942,39 @@ impl SkubChatApp {
             self.my_statusmsg = sm.clone();
             self.send_cmd("STA", Some(json!({ "status": st, "statusmsg": sm })));
         }
+        if reload_themes {
+            self.themes = storage::load_themes();
+        }
+        if let Some(fsz) = preview_font {
+            self.apply_font_size_val(ctx, fsz);
+        }
+        if let Some(tname) = preview_theme {
+            let t = self.find_theme(&tname);
+            self.active_theme = t.clone();
+            self.apply_theme(ctx, &t);
+        }
+        if restore_preview {
+            self.apply_font_size_val(ctx, self.settings.font_size);
+            let t = self.find_theme(&self.settings.theme);
+            self.active_theme = t.clone();
+            self.apply_theme(ctx, &t);
+        }
         if let Some(next_settings) = save_settings {
+            let old_bg = self.settings.chat_bg_url.trim().to_string();
+            let new_bg = next_settings.chat_bg_url.trim().to_string();
+            if !old_bg.is_empty() && old_bg != new_bg {
+                ctx.forget_image(&old_bg);
+            }
+            if !next_settings.show_eicons && self.settings.show_eicons {
+                ctx.forget_all_images();
+            }
+            self.msg_heights.clear();
             self.settings = next_settings;
             let _ = storage::save_settings(&self.settings);
-            self.apply_font_size(ctx);
+            self.apply_font_size_val(ctx, self.settings.font_size);
+            let t = self.find_theme(&self.settings.theme);
+            self.active_theme = t.clone();
+            self.apply_theme(ctx, &t);
         }
         if let Some((name, tid, note)) = trigger_save_memo {
             let tx = self.bg_tx.clone();
@@ -3359,7 +4047,50 @@ impl SkubChatApp {
 
 impl eframe::App for SkubChatApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.pending_forget_all {
+            self.pending_forget_all = false;
+            self.pending_forget_urls.clear();
+            ctx.forget_all_images();
+        } else if !self.pending_forget_urls.is_empty() {
+            for u in self.pending_forget_urls.drain(..) {
+                ctx.forget_image(&u);
+            }
+        }
+        let now_t = ctx.input(|i| i.time);
+        if now_t - self.last_image_gc > 15.0 {
+            self.last_image_gc = now_t;
+            let stale: Vec<String> = self
+                .known_chat_images
+                .iter()
+                .filter(|(_, &last)| now_t - last > 25.0)
+                .map(|(u, _)| u.clone())
+                .collect();
+            for u in stale {
+                self.known_chat_images.remove(&u);
+                ctx.forget_image(&u);
+            }
+        }
         self.poll_async();
+        if self.view == View::Chat
+            && !self.connected
+            && self.allow_auto_reconnect
+            && !self.loading
+        {
+            if let Some(at) = self.reconnect_at {
+                if std::time::Instant::now() >= at {
+                    self.reconnect_at = None;
+                    self.reconnect_attempt += 1;
+                    let ch = self.character.clone();
+                    self.add_console(format!(
+                        "Attempting reconnect (attempt #{})...",
+                        self.reconnect_attempt
+                    ));
+                    self.start_connect(ctx, ch);
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                }
+            }
+        }
         if self.view != View::Chat {
             self.video_bg.stop();
         }
@@ -3385,5 +4116,18 @@ mod tests {
             SkubChatApp::browser_profile_url("Skub The Second"),
             "https://www.f-list.net/c/Skub%20The%20Second/"
         );
+    }
+
+    #[test]
+    fn parses_timeout_arguments() {
+        assert_eq!(
+            SkubChatApp::parse_timeout_args("Skub The Second, 15"),
+            Some(("Skub The Second".to_string(), 15))
+        );
+        assert_eq!(
+            SkubChatApp::parse_timeout_args("Skub 30"),
+            Some(("Skub".to_string(), 30))
+        );
+        assert_eq!(SkubChatApp::parse_timeout_args("Skub, 0"), None);
     }
 }

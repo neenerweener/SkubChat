@@ -12,7 +12,9 @@ pub struct AppSettings {
     pub play_sounds: bool,
     pub notifications: bool,
     pub show_avatars: bool,
+    pub avatar_size: u32,
     pub show_eicons: bool,
+    pub eicon_size: u32,
     pub log_messages: bool,
     pub font_size: u32,
     pub idle_after_minutes: u32,
@@ -37,7 +39,9 @@ impl Default for AppSettings {
             play_sounds: true,
             notifications: true,
             show_avatars: true,
+            avatar_size: 20,
             show_eicons: true,
+            eicon_size: 100,
             log_messages: true,
             font_size: 14,
             idle_after_minutes: 15,
@@ -54,6 +58,159 @@ impl Default for AppSettings {
             log_history_limit: 200,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemeDef {
+    pub name: String,
+    pub is_dark: bool,
+    pub bg_color: [u8; 3],
+    pub panel_color: [u8; 3],
+    pub input_bg_color: [u8; 3],
+    pub text_color: [u8; 3],
+    pub muted_text_color: [u8; 3],
+    pub accent_color: [u8; 3],
+}
+
+pub fn builtin_themes() -> Vec<ThemeDef> {
+    vec![
+        ThemeDef {
+            name: "Dark".to_string(),
+            is_dark: true,
+            bg_color: [10, 10, 14],
+            panel_color: [20, 20, 26],
+            input_bg_color: [28, 28, 36],
+            text_color: [244, 244, 248],
+            muted_text_color: [160, 165, 175],
+            accent_color: [59, 130, 246],
+        },
+        ThemeDef {
+            name: "Light".to_string(),
+            is_dark: false,
+            bg_color: [255, 255, 255],
+            panel_color: [240, 242, 246],
+            input_bg_color: [228, 232, 238],
+            text_color: [18, 18, 22],
+            muted_text_color: [92, 98, 108],
+            accent_color: [37, 99, 235],
+        },
+        ThemeDef {
+            name: "Matrix".to_string(),
+            is_dark: true,
+            bg_color: [24, 26, 24],
+            panel_color: [16, 18, 16],
+            input_bg_color: [10, 13, 10],
+            text_color: [57, 255, 20],
+            muted_text_color: [42, 175, 55],
+            accent_color: [0, 210, 75],
+        },
+        ThemeDef {
+            name: "Girly".to_string(),
+            is_dark: false,
+            bg_color: [255, 214, 231],
+            panel_color: [255, 194, 220],
+            input_bg_color: [255, 232, 242],
+            text_color: [43, 36, 41],
+            muted_text_color: [108, 82, 96],
+            accent_color: [225, 65, 135],
+        },
+        ThemeDef {
+            name: "Oceanic".to_string(),
+            is_dark: true,
+            bg_color: [11, 25, 44],
+            panel_color: [17, 34, 64],
+            input_bg_color: [23, 45, 82],
+            text_color: [214, 228, 255],
+            muted_text_color: [136, 146, 176],
+            accent_color: [100, 220, 218],
+        },
+        ThemeDef {
+            name: "Sunset".to_string(),
+            is_dark: true,
+            bg_color: [35, 20, 38],
+            panel_color: [48, 27, 52],
+            input_bg_color: [62, 35, 66],
+            text_color: [255, 232, 214],
+            muted_text_color: [205, 155, 155],
+            accent_color: [255, 126, 95],
+        },
+        ThemeDef {
+            name: "Cyberpunk".to_string(),
+            is_dark: true,
+            bg_color: [18, 11, 36],
+            panel_color: [28, 18, 54],
+            input_bg_color: [38, 24, 72],
+            text_color: [102, 247, 255],
+            muted_text_color: [180, 130, 225],
+            accent_color: [255, 46, 151],
+        },
+        ThemeDef {
+            name: "Forest".to_string(),
+            is_dark: true,
+            bg_color: [19, 31, 23],
+            panel_color: [26, 43, 32],
+            input_bg_color: [34, 56, 42],
+            text_color: [217, 234, 211],
+            muted_text_color: [140, 172, 144],
+            accent_color: [106, 168, 79],
+        },
+    ]
+}
+
+pub fn get_themes_dir() -> PathBuf {
+    let dir = get_data_dir().join("themes");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn ensure_default_themes() {
+    let dir = get_themes_dir();
+    let readme_path = dir.join("README.txt");
+    if !readme_path.exists() {
+        let _ = fs::write(
+            &readme_path,
+            "SkubChat Custom Themes\r\n\
+            ======================\r\n\
+            To create your own theme:\r\n\
+            1. Copy any .json file in this folder and rename it (e.g. MyTheme.json).\r\n\
+            2. Change \"name\" to your theme's display name.\r\n\
+            3. Edit the [R, G, B] color values (0-255) and \"is_dark\" (true/false).\r\n\
+            4. Click \"Reload Themes\" in SkubChat Settings.\r\n",
+        );
+    }
+    for t in builtin_themes() {
+        let file_path = dir.join(format!("{}.json", sanitize_filename(&t.name)));
+        if !file_path.exists() {
+            if let Ok(json) = serde_json::to_string_pretty(&t) {
+                let _ = fs::write(file_path, json);
+            }
+        }
+    }
+}
+
+pub fn load_themes() -> Vec<ThemeDef> {
+    ensure_default_themes();
+    let dir = get_themes_dir();
+    let mut loaded: Vec<ThemeDef> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                if let Ok(content) = fs::read_to_string(&path) {
+                    if let Ok(theme) = serde_json::from_str::<ThemeDef>(&content) {
+                        if !theme.name.trim().is_empty() {
+                            loaded.push(theme);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if loaded.is_empty() {
+        return builtin_themes();
+    }
+    loaded.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    loaded
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

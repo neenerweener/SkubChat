@@ -382,10 +382,16 @@ pub fn parse_bbcode_styled(raw: &str, base_italic: bool) -> Vec<BbSegment> {
                 if let Some(url_val) = tag_raw.strip_prefix("url=").or_else(|| tag_raw.strip_prefix("URL=")) {
                     if let Some(close_rel) = input[i + rel_end + 1..].to_lowercase().find("[/url]") {
                         flush(&mut buf, &mut out, &style);
-                        let label = input[i + rel_end + 1..i + rel_end + 1 + close_rel].to_string();
+                        let raw_label = &input[i + rel_end + 1..i + rel_end + 1 + close_rel];
+                        let clean_url = url_val.trim().to_string();
+                        let label = if raw_label.trim().is_empty() {
+                            clean_url.clone()
+                        } else {
+                            raw_label.to_string()
+                        };
                         out.push(BbSegment::Link {
                             label,
-                            url: url_val.trim().to_string(),
+                            url: clean_url,
                         });
                         i = i + rel_end + 1 + close_rel + "[/url]".len();
                         continue;
@@ -529,31 +535,91 @@ pub fn parse_bbcode_styled(raw: &str, base_italic: bool) -> Vec<BbSegment> {
     out
 }
 
+pub fn outlined_gender_name(
+    ui: &mut Ui,
+    text: &str,
+    font_id: egui::FontId,
+    color: Color32,
+    italics: bool,
+) -> egui::Response {
+    let make_job = |c: Color32| {
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat {
+                font_id: font_id.clone(),
+                color: c,
+                italics,
+                ..Default::default()
+            },
+        );
+        job
+    };
+    let fg_galley = ui.fonts(|f| f.layout_job(make_job(color)));
+    let outline_galley = ui.fonts(|f| f.layout_job(make_job(Color32::BLACK)));
+    let pad = egui::vec2(5.0, 3.0);
+    let (rect, resp) = ui.allocate_exact_size(fg_galley.size() + pad * 2.0, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let pos = rect.min + pad;
+        let painter = ui.painter();
+        for (radius, steps) in [(5.0_f32, 8usize), (2.5_f32, 4usize)] {
+            for step in 0..steps {
+                let angle = (step as f32) * std::f32::consts::TAU / (steps as f32);
+                let offset = egui::vec2(angle.cos() * radius, angle.sin() * radius);
+                painter.galley(pos + offset, outline_galley.clone(), Color32::BLACK);
+            }
+        }
+        painter.galley(pos, fg_galley, color);
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            let y = pos.y + rect.height() - pad.y * 2.0 + 1.0;
+            painter.line_segment(
+                [egui::pos2(pos.x, y), egui::pos2(rect.max.x - pad.x, y)],
+                egui::Stroke::new(1.0_f32, color),
+            );
+        }
+    }
+    resp
+}
+
 pub fn render_bbcode(
     ui: &mut Ui,
     raw: &str,
     show_eicons: bool,
+    eicon_size: f32,
     my_character: &str,
     flags_lookup: &dyn Fn(&str) -> UserMenuFlags,
 ) -> Option<BbAction> {
-    render_bbcode_styled(ui, raw, show_eicons, false, my_character, flags_lookup)
+    render_bbcode_styled(ui, raw, show_eicons, eicon_size, false, my_character, flags_lookup)
 }
 
 pub fn render_bbcode_styled(
     ui: &mut Ui,
     raw: &str,
     show_eicons: bool,
+    eicon_size: f32,
     base_italic: bool,
     my_character: &str,
     flags_lookup: &dyn Fn(&str) -> UserMenuFlags,
 ) -> Option<BbAction> {
-    render_bbcode_full(ui, raw, show_eicons, base_italic, None, my_character, flags_lookup)
+    render_bbcode_full(
+        ui,
+        raw,
+        show_eicons,
+        eicon_size,
+        base_italic,
+        None,
+        my_character,
+        flags_lookup,
+    )
 }
 
 pub fn render_bbcode_full(
     ui: &mut Ui,
     raw: &str,
     show_eicons: bool,
+    eicon_size: f32,
     base_italic: bool,
     inlines: Option<&Value>,
     my_character: &str,
@@ -696,7 +762,7 @@ pub fn render_bbcode_full(
                         );
                         ui.add(
                             egui::Image::new(url)
-                                .fit_to_exact_size(egui::vec2(36.0, 36.0))
+                                .fit_to_exact_size(egui::vec2(eicon_size, eicon_size))
                                 .rounding(4.0),
                         )
                         .on_hover_text(format!(":{name}:"));
@@ -753,6 +819,7 @@ pub fn render_bbcode_full(
                                 ui,
                                 &body,
                                 show_eicons,
+                                eicon_size,
                                 base_italic,
                                 inlines,
                                 my_character,
@@ -771,6 +838,7 @@ pub fn render_bbcode_full(
                                 ui,
                                 &body,
                                 show_eicons,
+                                eicon_size,
                                 base_italic,
                                 inlines,
                                 my_character,
@@ -819,6 +887,18 @@ mod tests {
                 big: false,
                 small: false,
                 color: Some(Color32::from_rgb(235, 77, 75)),
+            }]
+        );
+    }
+
+    #[test]
+    fn empty_url_label_falls_back_to_url() {
+        let segs = parse_bbcode("[url=Website.com][/url]");
+        assert_eq!(
+            segs,
+            vec![BbSegment::Link {
+                label: "Website.com".to_string(),
+                url: "Website.com".to_string(),
             }]
         );
     }
