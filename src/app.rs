@@ -2938,8 +2938,10 @@ impl SkubChatApp {
                 .stick_to_bottom(true)
                 .show_viewport(ui, |ui, viewport| {
                     ui.set_min_width(avail_w);
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     let mut cur_y = 0.0_f32;
-                    for m in &msgs {
+                    let total_msgs = msgs.len();
+                    for (msg_idx, m) in msgs.iter().enumerate() {
                         let key = {
                             use std::hash::{Hash, Hasher};
                             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2949,13 +2951,16 @@ impl SkubChatApp {
                             m.msg_type.hash(&mut h);
                             h.finish()
                         };
-                        if let Some(&cached_h) = self.msg_heights.get(&key) {
-                            if cur_y + cached_h < viewport.min.y - 250.0
-                                || cur_y > viewport.max.y + 250.0
-                            {
-                                ui.add_space(cached_h + 2.0);
-                                cur_y += cached_h + 2.0;
-                                continue;
+                        let can_virtualize = msg_idx < total_msgs.saturating_sub(20);
+                        if can_virtualize {
+                            if let Some(&cached_h) = self.msg_heights.get(&key) {
+                                if cur_y + cached_h < viewport.min.y - 500.0
+                                    || cur_y > viewport.max.y + 500.0
+                                {
+                                    ui.allocate_space(Vec2::new(1.0, cached_h));
+                                    cur_y += cached_h + 4.0;
+                                    continue;
+                                }
                             }
                         }
 
@@ -3104,8 +3109,7 @@ impl SkubChatApp {
                             });
                         let actual_h = frame_resp.response.rect.height();
                         new_heights.push((key, actual_h));
-                        cur_y += actual_h + 2.0;
-                        ui.add_space(2.0);
+                        cur_y += actual_h + 4.0;
                     }
                 });
             if self.msg_heights.len() > 1200 {
