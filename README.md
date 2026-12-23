@@ -4,20 +4,18 @@ If you wish to compile the chat yourself follow the steps below
 A fast, lightweight F-Chat desktop client built in Rust.
 
 Key Features
+• Core Chat: All core functions that F-chat 3.0 has.
+• Custom chat themes, you can easily create your own and share it with anyone using this client.
+• Turn emoticons off or make them bigger
+• Background support, all common image types, gif, webm and mp4 support. (Can be muted if it plays audio)
+• In app profile viewer
+• Friends are displayed separatly with a ♥ emoji, Bookmarks with a star emoji
 
-• Core Chat: Full F-List login, character selection, channels, and private messages (PMs).
-• Organized Sidebar: Keeps PMs above channels with unread counts, pin toggles (🟢 / 🔴), close buttons, and quick status updates (Online, Looking, Away, Busy, DND).
-• Sorted User Lists: Separates channel members from friends and bookmarks, sorting them by Moderators → Friends → Bookmarks → Everyone else.
-• User Actions: Right-click any user to message them, view their profile or memo, bookmark, hide ads, ignore, or report them.
-• Built-in Profile Viewer: View character details, BBCode descriptions, and image galleries (with keyboard navigation and a save-to-Downloads button).
-• BBCode Composer: Pinned message bar with formatting buttons, live preview, character counters, and separate Chat and Ads modes.
-• Custom Backgrounds & Themes: Supports static images, GIFs, and looping .mp4/.webm video backgrounds (with volume control), plus adjustable font sizes and transparency.
+System Requirements
+• Can probably run on a rock as long as it has 256mb of free ram.
 
-Requirements
-
-• Windows 10 or 11
+If you want to compile it yourself you have to 
 • Rust (1.77+) — install from rustup.rs
-
 Quick Start
 
 1. Download the code:
